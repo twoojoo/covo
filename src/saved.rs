@@ -36,16 +36,35 @@ impl Command {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Saved {
     #[serde(default)]
     pub commands: Vec<Command>,
     #[serde(default)]
     pub folders: Vec<String>,
+    /// How long terminals nobody typed in stay open. Zero is forever.
+    #[serde(default = "default_close_unused")]
+    pub close_unused_secs: u32,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
     next_id: u64,
+}
+
+fn default_close_unused() -> u32 {
+    60
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            commands: Vec::new(),
+            folders: Vec::new(),
+            close_unused_secs: default_close_unused(),
+            path: PathBuf::new(),
+            next_id: 0,
+        }
+    }
 }
 
 impl Saved {
@@ -114,6 +133,11 @@ impl Saved {
             self.folders.push(folder.to_owned());
             self.folders.sort();
         }
+        self.store()
+    }
+
+    pub fn set_close_unused(&mut self, secs: u32) -> io::Result<()> {
+        self.close_unused_secs = secs;
         self.store()
     }
 
@@ -204,6 +228,19 @@ mod tests {
         assert_eq!(last.commands.len(), 1);
         assert_eq!(last.commands[0].name(), "tre");
         assert!(last.folders.is_empty());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn close_unused_defaults_to_a_minute() {
+        let path = file("unused");
+        assert_eq!(Saved::load(path.clone()).0.close_unused_secs, 60);
+        // Written before the setting existed.
+        fs::write(&path, r#"{"commands": [], "folders": []}"#).unwrap();
+        let (mut saved, _) = Saved::load(path.clone());
+        assert_eq!(saved.close_unused_secs, 60);
+        saved.set_close_unused(0).unwrap();
+        assert_eq!(Saved::load(path.clone()).0.close_unused_secs, 0);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

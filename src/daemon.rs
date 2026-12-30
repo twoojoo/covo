@@ -71,6 +71,8 @@ struct Tab {
     /// Set when the terminal only exists to run a saved command.
     saved: Option<Command>,
     started: Instant,
+    /// Whether anything was ever typed in it.
+    used: bool,
     /// Last known one: it cannot be asked any more once the process ended.
     folder: Option<PathBuf>,
     hidden: bool,
@@ -268,6 +270,7 @@ impl Daemon {
             selected: self.selected,
             commands: self.saved.commands.clone(),
             folders: self.saved.folders.clone(),
+            close_unused_secs: self.saved.close_unused_secs,
             kept,
             failures,
         };
@@ -293,6 +296,7 @@ impl Daemon {
             Message::Request(from, request) if current(from) => self.request(request),
             Message::Input(from, id, bytes) if current(from) => {
                 if let Some(tab) = self.tab(id) {
+                    tab.used = true;
                     tab.session.write(bytes);
                 }
             }
@@ -426,6 +430,10 @@ impl Daemon {
                 let result = self.saved.move_command(command, before);
                 self.report(result);
             }
+            Request::CloseUnused { secs } => {
+                let result = self.saved.set_close_unused(secs);
+                self.report(result);
+            }
             Request::ToggleFolder { folder } => {
                 let result = self.saved.toggle_folder(&folder);
                 self.report(result);
@@ -476,6 +484,7 @@ impl Daemon {
                 for index in 0..self.tabs.len() {
                     self.poll(index);
                 }
+                self.close_unused();
                 self.after(POLL, Timer::Poll);
             }
         }
@@ -561,6 +570,7 @@ impl Daemon {
             restarting: false,
             saved,
             started: Instant::now(),
+            used: false,
             folder: Some(folder),
             hidden: false,
         });
@@ -574,9 +584,26 @@ impl Daemon {
         }
     }
 
+    /// Terminals opened and then forgotten. Even half a command counts as use, and so does
+    /// giving the terminal a name.
+    fn close_unused(&mut self) {
+        let limit = Duration::from_secs(self.saved.close_unused_secs.into());
+        if limit.is_zero() {
+            return;
+        }
+        let unused = |t: &&Tab| {
+            !t.used && t.saved.is_none() && t.custom_name.is_none() && t.started.elapsed() >= limit
+        };
+        let ids: Vec<_> = self.tabs.iter().filter(unused).map(|t| t.id).collect();
+        for id in ids {
+            self.close(id);
+        }
+    }
+
     fn started(&mut self, index: usize, command: Option<String>) {
         let tab = &mut self.tabs[index];
         tab.serial += 1;
+        tab.used = true;
         tab.stops = 0;
         tab.current = command;
         tab.status = Status::Running;

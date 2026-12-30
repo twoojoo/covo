@@ -14,6 +14,9 @@ Alacritty's engine (`alacritty_terminal`).
   background service. Reopen it to find everything there, further along. They stop with
   **Menu > Stop everything and quit**, at logout or at shutdown.
 - Drag terminals and commands to reorder them.
+- Terminals you never typed in close after 1 minute. Change it in **Menu > Close unused
+  terminals**, or set any number of seconds as `close_unused_secs` in `saved.json`.
+  Renamed terminals and saved commands are left alone.
 - Double click a terminal to rename it; an empty name restores the automatic one.
 - **Commands**, at the bottom: saved ones start with a click in a terminal of their own,
   which closes when the command ends. If the command is already running, the click shows
@@ -27,7 +30,7 @@ Alacritty's engine (`alacritty_terminal`).
   retries until the network is ready.
 - **☆** saves the current terminal's folder (again to remove it). Saved folders open from
   the arrow next to **+**.
-- Commands and folders are kept in `~/.config/covo/saved.json`.
+- Commands, folders and settings are kept in `~/.config/covo/saved.json`.
 - A notification tells you when a command fails while you are not looking.
 
 | Keys | Action |

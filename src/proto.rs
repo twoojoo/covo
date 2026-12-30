@@ -15,7 +15,7 @@ use crate::saved::Command;
 /// updates, so they do meet: prefer adding optional fields.
 pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests: older daemons ignore the ones they do not know.
-pub const REVISION: u32 = 1;
+pub const REVISION: u32 = 2;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -64,6 +64,9 @@ pub struct State {
     pub kept: Vec<u64>,
     /// Saved commands whose last run failed, with the reason.
     pub failures: Vec<(u64, String)>,
+    /// Seconds before closing a terminal nobody typed in; zero is never.
+    #[serde(default)]
+    pub close_unused_secs: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,6 +89,8 @@ pub enum Request {
     /// Without `before`, to the end. Since revision 1.
     MoveTab { id: u64, before: Option<u64> },
     MoveCommand { command: u64, before: Option<u64> },
+    /// Zero is never. Since revision 2.
+    CloseUnused { secs: u32 },
     /// End every terminal and the daemon. Must keep working across protocols.
     Shutdown,
 }

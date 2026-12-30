@@ -90,6 +90,15 @@ impl Covo {
             popover.set_halign(gtk::Align::Start);
         }
         let menu = gio::Menu::new();
+        let unused = gio::Menu::new();
+        for (label, secs) in
+            [("After 1 minute", 60), ("After 5 minutes", 300), ("After 30 minutes", 1800), ("Never", 0)]
+        {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some("app.close-unused"), Some(&secs.to_variant()));
+            unused.append_item(&item);
+        }
+        menu.append_submenu(Some("Close unused terminals"), &unused);
         menu.append(Some("Stop everything and quit"), Some("app.stop-all"));
         let menu = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
@@ -301,6 +310,18 @@ impl Covo {
         let covo = self.clone();
         stop_all.connect_activate(move |_, _| covo.ask_stop_all());
         self.app.add_action(&stop_all);
+
+        // Off until the daemon says what the setting is.
+        let close_unused =
+            gio::SimpleAction::new_stateful("close-unused", Some(glib::VariantTy::INT32), &(-1).to_variant());
+        close_unused.set_enabled(false);
+        let covo = self.clone();
+        close_unused.connect_activate(move |_, secs| {
+            if let Some(secs) = secs.and_then(|s| s.get::<i32>()) {
+                covo.request(Request::CloseUnused { secs: secs.max(0) as u32 });
+            }
+        });
+        self.app.add_action(&close_unused);
 
         // "covo --new-tab", meant for a desktop shortcut.
         let new_tab = gio::SimpleAction::new("new-tab", None);
@@ -560,6 +581,11 @@ impl Covo {
             || runs(&old) != runs(&state)
         {
             self.fill_commands();
+        }
+        let action = self.app.lookup_action("close-unused");
+        if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+            action.set_enabled(self.revision.get() >= 2);
+            action.set_state(&(state.close_unused_secs as i32).to_variant());
         }
         if old.folders != state.folders || self.folders.n_items() == 0 {
             self.fill_folders();
