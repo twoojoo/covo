@@ -1,0 +1,31 @@
+[package]
+name = "covo"
+version = "0.1.0"
+edition = "2024"
+
+# The daemon and the window share this library. It must not use GTK, so that the
+# daemon stays small and does not load it.
+[lib]
+name = "covo_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "covo"
+path = "src/main.rs"
+
+[[bin]]
+name = "covod"
+path = "src/bin/covod.rs"
+
+[dependencies]
+adw = { version = "0.9", package = "libadwaita", features = ["v1_7"] }
+alacritty_terminal = "0.26"
+async-channel = "2.5.0"
+gtk = { version = "0.11", package = "gtk4", features = ["v4_18"] }
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+lto = "thin"
+strip = true

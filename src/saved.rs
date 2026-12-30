@@ -1,0 +1,236 @@
+//! Commands and folders the user keeps, stored in ~/.config/covo/saved.json.
+
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Command {
+    /// Tells commands apart. Zero until it is saved for the first time.
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub label: String,
+    pub command: String,
+    /// Empty means the home folder.
+    #[serde(default)]
+    pub folder: String,
+    /// Start it again whenever it stops.
+    #[serde(default)]
+    pub keep_alive: bool,
+    /// Start it when the user logs in.
+    #[serde(default)]
+    pub at_login: bool,
+}
+
+impl Command {
+    pub fn name(&self) -> &str {
+        if self.label.is_empty() {
+            self.command.lines().next().unwrap_or_default()
+        } else {
+            &self.label
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub commands: Vec<Command>,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    next_id: u64,
+}
+
+impl Saved {
+    pub fn default_path() -> PathBuf {
+        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let config = config.filter(|d| d.is_absolute()).unwrap_or_else(|| home().join(".config"));
+        config.join("covo/saved.json")
+    }
+
+    /// An unreadable file is set aside, never overwritten. The message says where.
+    pub fn load(path: PathBuf) -> (Self, Option<String>) {
+        let mut problem = None;
+        let mut saved = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).unwrap_or_else(|error| {
+                let aside = path.with_extension("json.broken");
+                let _ = fs::rename(&path, &aside);
+                problem = Some(format!("{}: {error}", aside.display()));
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        };
+        saved.path = path;
+        saved.next_id = saved.commands.iter().map(|c| c.id).max().unwrap_or(0);
+        for command in saved.commands.iter_mut().filter(|c| c.id == 0) {
+            saved.next_id += 1;
+            command.id = saved.next_id;
+        }
+        (saved, problem)
+    }
+
+    /// Add a command, or replace the one with the same id.
+    pub fn put(&mut self, mut command: Command) -> io::Result<()> {
+        match self.commands.iter_mut().find(|c| c.id == command.id) {
+            Some(old) => *old = command,
+            None => {
+                self.next_id += 1;
+                command.id = self.next_id;
+                self.commands.push(command);
+            }
+        }
+        self.store()
+    }
+
+    pub fn remove(&mut self, id: u64) -> io::Result<()> {
+        self.commands.retain(|c| c.id != id);
+        self.store()
+    }
+
+    pub fn move_command(&mut self, id: u64, before: Option<u64>) -> io::Result<()> {
+        move_before(&mut self.commands, id, before, |c| c.id);
+        self.store()
+    }
+
+    pub fn any_at_login(&self) -> bool {
+        self.commands.iter().any(|c| c.at_login)
+    }
+
+    pub fn has_folder(&self, folder: &str) -> bool {
+        self.folders.iter().any(|f| f == folder)
+    }
+
+    pub fn toggle_folder(&mut self, folder: &str) -> io::Result<()> {
+        if self.has_folder(folder) {
+            self.folders.retain(|f| f != folder);
+        } else {
+            self.folders.push(folder.to_owned());
+            self.folders.sort();
+        }
+        self.store()
+    }
+
+    /// Commands may hold secrets, so only the user can read the file.
+    fn store(&self) -> io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let new = self.path.with_extension("json.new");
+        let _ = fs::remove_file(&new);
+        let mut file =
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        fs::rename(new, &self.path)
+    }
+}
+
+/// Put an item right before another one, or last.
+pub fn move_before<T>(items: &mut Vec<T>, id: u64, before: Option<u64>, key: impl Fn(&T) -> u64) {
+    if before == Some(id) {
+        return;
+    }
+    let Some(from) = items.iter().position(|i| key(i) == id) else { return };
+    let item = items.remove(from);
+    let to = before.and_then(|b| items.iter().position(|i| key(i) == b));
+    items.insert(to.unwrap_or(items.len()), item);
+}
+
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from)
+}
+
+/// Expand a leading `~`; empty means home.
+pub fn expand(folder: &str) -> PathBuf {
+    let home = home();
+    match folder.trim() {
+        "" | "~" => home,
+        folder => match folder.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => folder.into(),
+        },
+    }
+}
+
+/// The opposite, for display.
+pub fn shorten(path: &Path) -> String {
+    match path.strip_prefix(home()) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("covo-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("saved.json")
+    }
+
+    #[test]
+    fn survives_a_restart() {
+        let path = file("restart");
+        let (mut saved, problem) = Saved::load(path.clone());
+        assert!(problem.is_none());
+        let command = |label: &str| Command {
+            label: label.into(),
+            command: "echo 'a \"b\"'".into(),
+            ..Default::default()
+        };
+        saved.put(command("uno")).unwrap();
+        saved.put(command("due")).unwrap();
+        saved.toggle_folder("/tmp").unwrap();
+
+        let (mut again, _) = Saved::load(path.clone());
+        assert_eq!(again.commands, saved.commands);
+        assert!(again.has_folder("/tmp"));
+
+        let edited = Command { label: "tre".into(), ..again.commands[0].clone() };
+        again.put(edited).unwrap();
+        again.remove(again.commands[1].id).unwrap();
+        again.toggle_folder("/tmp").unwrap();
+        let (last, _) = Saved::load(path.clone());
+        assert_eq!(last.commands.len(), 1);
+        assert_eq!(last.commands[0].name(), "tre");
+        assert!(last.folders.is_empty());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn moves() {
+        let moved = |id, before| {
+            let mut items = vec![1, 2, 3, 4];
+            move_before(&mut items, id, before, |i| *i);
+            items
+        };
+        assert_eq!(moved(1, Some(3)), [2, 1, 3, 4]);
+        assert_eq!(moved(4, Some(1)), [4, 1, 2, 3]);
+        assert_eq!(moved(2, None), [1, 3, 4, 2]);
+        assert_eq!(moved(2, Some(2)), [1, 2, 3, 4]);
+        assert_eq!(moved(9, Some(1)), [1, 2, 3, 4]);
+        // Its neighbour was closed meanwhile.
+        assert_eq!(moved(1, Some(9)), [2, 3, 4, 1]);
+    }
+
+    #[test]
+    fn broken_file_is_kept() {
+        let path = file("broken");
+        fs::write(&path, "{ nope").unwrap();
+        let (mut saved, problem) = Saved::load(path.clone());
+        assert!(problem.is_some());
+        saved.toggle_folder("/tmp").unwrap();
+        assert_eq!(fs::read_to_string(path.with_extension("json.broken")).unwrap(), "{ nope");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

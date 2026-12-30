@@ -1,0 +1,849 @@
+//! The daemon: owns every terminal and all that must go on without a window.
+//! One thread takes all decisions; the others only bring it messages.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+
+use crate::colors::Palette;
+use crate::proto::{self, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State, Status};
+use crate::proto::{TabInfo, take_id};
+use crate::saved::{Command, Saved, expand, home, move_before};
+use crate::session::{Client, Note, Report, Session, paste};
+
+/// A command names its terminal only after running this long: `cd` and `ls` never do.
+const NAMING_DELAY: Duration = Duration::from_millis(1500);
+/// How often shells without our hook are checked.
+const POLL: Duration = Duration::from_secs(1);
+/// The hook reports before the shell has drawn its prompt: let it get ready.
+const PROMPT_DELAY: Duration = Duration::from_millis(80);
+/// Longest pause before a kept-alive command starts again.
+const MAX_RETRY_SECS: u64 = 30;
+/// A run this long counts as working, so the next pause is short again.
+const STEADY: Duration = Duration::from_secs(60);
+/// Failures in a row before bothering the user about a kept-alive command.
+const NOTIFY_AFTER: u32 = 5;
+
+enum Message {
+    Connected(UnixStream),
+    Request(u64, Request),
+    Input(u64, u64, Vec<u8>),
+    Disconnected(u64),
+    /// The window received everything after falling behind.
+    CaughtUp(u64),
+    /// From the session with this number.
+    Note(u64, Note),
+    Problem(String),
+}
+
+enum Timer {
+    Name { tab: u64, serial: u64 },
+    RunAgain { tab: u64 },
+    Retry { tab: u64, session: u64 },
+    Poll,
+}
+
+struct Tab {
+    id: u64,
+    session: Session,
+    /// Changes when the process is replaced, so that late messages are recognized.
+    session_number: u64,
+    size: Size,
+    status: Status,
+    /// Counts commands, to tell whether a delayed action still applies.
+    serial: u64,
+    /// Command shown as the name, and the one that restart runs.
+    command: Option<String>,
+    /// Command running now, or the last one that ran.
+    current: Option<String>,
+    custom_name: Option<String>,
+    stops: u32,
+    restarting: bool,
+    /// Set when the terminal only exists to run a saved command.
+    saved: Option<Command>,
+    started: Instant,
+    /// Last known one: it cannot be asked any more once the process ended.
+    folder: Option<PathBuf>,
+    hidden: bool,
+}
+
+impl Tab {
+    fn name(&self) -> String {
+        let command =
+            || self.command.as_ref().map(|c| c.lines().next().unwrap_or_default().to_owned());
+        let saved = || self.saved.as_ref().map(|s| s.name().to_owned());
+        self.custom_name
+            .clone()
+            .or_else(saved)
+            .or_else(command)
+            .unwrap_or_else(|| "Terminal".into())
+    }
+
+    fn info(&mut self) -> TabInfo {
+        self.folder = self.session.cwd().or(self.folder.take());
+        let running_or_saved = self.session.hooked || self.saved.is_some();
+        TabInfo {
+            id: self.id,
+            name: self.name(),
+            custom_name: self.custom_name.clone(),
+            status: self.status,
+            folder: self.folder.clone(),
+            command: self.command.clone(),
+            // Shells without the hook give process names, not commands safe to run again.
+            can_restart: running_or_saved && self.command.is_some(),
+            saved: self.saved.as_ref().map(|s| s.id),
+            stops: self.stops,
+            hidden: self.hidden,
+        }
+    }
+
+    fn saved_id(&self) -> Option<u64> {
+        self.saved.as_ref().map(|s| s.id)
+    }
+
+    fn running(&self) -> bool {
+        self.status == Status::Running
+    }
+
+    fn interrupt(&mut self) {
+        if self.running() {
+            let signal = match self.stops {
+                0 => libc::SIGINT,
+                1 => libc::SIGTERM,
+                _ => libc::SIGKILL,
+            };
+            self.stops += 1;
+            self.session.signal(signal);
+        }
+    }
+}
+
+struct Daemon {
+    tx: Sender<Message>,
+    timers: Vec<(Instant, Timer)>,
+    tabs: Vec<Tab>,
+    selected: Option<u64>,
+    saved: Saved,
+    kept: HashSet<u64>,
+    /// How many times in a row each kept-alive command stopped early.
+    retries: HashMap<u64, u32>,
+    failures: HashMap<u64, String>,
+    client: Option<Arc<Client>>,
+    /// What the window knows, to send only changes.
+    sent: Option<State>,
+    /// Sent after the state, which must include the terminal.
+    select: Option<u64>,
+    dark: bool,
+    last_number: u64,
+    quit: bool,
+    /// Found while starting, for the first window.
+    problem: Option<String>,
+    /// Tells the service manager whether to start us at login.
+    at_login: Sender<bool>,
+}
+
+/// Serve until asked to shut down. `login` is set for the first run since the user logged in.
+pub fn run(listener: UnixListener, saved: PathBuf, login: bool) {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn({
+        let tx = tx.clone();
+        move || {
+            for stream in listener.incoming().flatten() {
+                if tx.send(Message::Connected(stream)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let (saved, problem) = Saved::load(saved);
+    // One thread, so that the last change wins.
+    let (at_login, changes) = mpsc::channel();
+    thread::spawn({
+        let tx = tx.clone();
+        move || {
+            for on in changes {
+                if let Err(error) = start_at_login(on) {
+                    let text = format!("Could not change start at login: {error}");
+                    let _ = tx.send(Message::Problem(text));
+                }
+            }
+        }
+    });
+    let mut daemon = Daemon {
+        tx,
+        timers: vec![(Instant::now() + POLL, Timer::Poll)],
+        tabs: Vec::new(),
+        selected: None,
+        saved,
+        kept: HashSet::new(),
+        retries: HashMap::new(),
+        failures: HashMap::new(),
+        client: None,
+        sent: None,
+        select: None,
+        dark: false,
+        last_number: 0,
+        quit: false,
+        problem: problem
+            .map(|p| format!("Saved commands are unreadable, set aside in {p}")),
+        at_login,
+    };
+    // The file may have been edited by hand.
+    if daemon.saved.any_at_login() {
+        let _ = daemon.at_login.send(true);
+    }
+    if login {
+        daemon.launch_at_login();
+    }
+    daemon.serve(rx);
+}
+
+impl Daemon {
+    fn serve(&mut self, rx: Receiver<Message>) {
+        while !self.quit {
+            let next = self.timers.iter().map(|(at, _)| *at).min();
+            let wait = next.map_or(POLL, |at| at.saturating_duration_since(Instant::now()));
+            match rx.recv_timeout(wait) {
+                Ok(message) => self.handle(message),
+                Err(RecvTimeoutError::Timeout) => (),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            let now = Instant::now();
+            let (due, later) =
+                std::mem::take(&mut self.timers).into_iter().partition(|(at, _)| *at <= now);
+            self.timers = later;
+            for (_, timer) in due {
+                self.elapsed(timer);
+            }
+            self.send_state();
+        }
+    }
+
+    fn after(&mut self, delay: Duration, timer: Timer) {
+        self.timers.push((Instant::now() + delay, timer));
+    }
+
+    fn number(&mut self) -> u64 {
+        self.last_number += 1;
+        self.last_number
+    }
+
+    fn tab(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn reply(&self, reply: &Reply) {
+        if let Some(client) = &self.client {
+            client.push(proto::json(reply));
+        }
+    }
+
+    fn problem(&self, text: String) {
+        if self.client.is_some() {
+            self.reply(&Reply::Problem { text });
+        } else {
+            notify_desktop("Covo", &text);
+        }
+    }
+
+    fn send_state(&mut self) {
+        if self.client.is_none() {
+            return;
+        }
+        let mut failures: Vec<_> = self.failures.iter().map(|(k, v)| (*k, v.clone())).collect();
+        failures.sort();
+        let mut kept: Vec<_> = self.kept.iter().copied().collect();
+        kept.sort();
+        let state = State {
+            tabs: self.tabs.iter_mut().map(Tab::info).collect(),
+            selected: self.selected,
+            commands: self.saved.commands.clone(),
+            folders: self.saved.folders.clone(),
+            kept,
+            failures,
+        };
+        if self.sent.as_ref() != Some(&state) {
+            self.sent = Some(state.clone());
+            self.reply(&Reply::State(state));
+        }
+        if let Some(id) = self.select.take() {
+            self.reply(&Reply::Select { id });
+        }
+    }
+
+    // ---- Messages --------------------------------------------------------
+
+    fn handle(&mut self, message: Message) {
+        let current = |n: u64| self.client.as_ref().is_some_and(|c| c.number == n);
+        match message {
+            Message::Connected(stream) => {
+                if let Err(error) = self.connect(stream) {
+                    eprintln!("connection failed: {error}");
+                }
+            }
+            Message::Request(from, request) if current(from) => self.request(request),
+            Message::Input(from, id, bytes) if current(from) => {
+                if let Some(tab) = self.tab(id) {
+                    tab.session.write(bytes);
+                }
+            }
+            Message::Disconnected(from) if current(from) => {
+                if let Some(client) = self.client.take() {
+                    client.close();
+                }
+            }
+            Message::CaughtUp(from) if current(from) => {
+                if let Some(client) = self.client.clone() {
+                    for tab in &self.tabs {
+                        if tab.session.is_stale() {
+                            tab.session.watch(&client);
+                        }
+                    }
+                }
+            }
+            Message::Note(number, note) => {
+                let tab = self.tabs.iter().position(|t| t.session_number == number);
+                if let Some(index) = tab {
+                    self.note(index, note);
+                }
+            }
+            Message::Problem(text) => self.problem(text),
+            // From a window that was replaced.
+            _ => (),
+        }
+    }
+
+    /// The latest window wins: the app itself never runs twice.
+    fn connect(&mut self, stream: UnixStream) -> io::Result<()> {
+        let number = self.number();
+        let tx = self.tx.clone();
+        let reader = stream.try_clone()?;
+        let client = Client::new(number, stream, move || {
+            let _ = tx.send(Message::CaughtUp(number));
+        })?;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut frames = FrameReader::new(reader);
+            while let Ok((kind, payload)) = frames.read() {
+                let message = match kind {
+                    JSON => match serde_json::from_slice(payload) {
+                        Ok(request) => Message::Request(number, request),
+                        // From a newer window: it knows our version and copes.
+                        Err(error) => {
+                            eprintln!("unknown request: {error}");
+                            continue;
+                        }
+                    },
+                    INPUT => match take_id(payload) {
+                        Some((id, bytes)) => Message::Input(number, id, bytes.to_vec()),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                if tx.send(message).is_err() {
+                    break;
+                }
+            }
+            let _ = tx.send(Message::Disconnected(number));
+        });
+        if let Some(old) = self.client.replace(client) {
+            old.close();
+        }
+        self.sent = None;
+        self.select = None;
+        self.reply(&Reply::Hello { protocol: PROTOCOL, revision: REVISION });
+        if let Some(problem) = self.problem.take() {
+            self.problem(problem);
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, request: Request) {
+        match request {
+            Request::Watch { id } => {
+                let client = self.client.clone();
+                if let (Some(tab), Some(client)) = (self.tab(id), client) {
+                    tab.session.watch(&client);
+                    self.selected = Some(id);
+                }
+            }
+            Request::Resize { id, cols, lines, width, height } => {
+                if let Some(tab) = self.tab(id) {
+                    let size = Size {
+                        cols: cols.clamp(2, 2000).into(),
+                        lines: lines.clamp(1, 1000).into(),
+                    };
+                    tab.size = size;
+                    tab.session.resize(size, width, height);
+                }
+            }
+            Request::Theme { dark } => self.dark = dark,
+            Request::Open { folder } => {
+                self.open(folder.filter(|d| d.is_dir()).unwrap_or_else(home), None)
+            }
+            Request::Launch { command } => self.launch(command),
+            Request::Close { id } => {
+                self.release(id);
+                self.close(id);
+            }
+            Request::Hide { id } => {
+                if let Some(tab) = self.tab(id) {
+                    tab.hidden = true;
+                }
+            }
+            Request::Stop { id } => self.stop(id),
+            Request::Restart { id } => self.restart(id),
+            Request::Rename { id, name } => {
+                if let Some(tab) = self.tab(id) {
+                    tab.custom_name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+                }
+            }
+            Request::Keep { command, on } => self.set_kept(command, on),
+            Request::PutCommand { command } => self.put_command(command),
+            Request::RemoveCommand { command } => {
+                let before = self.saved.any_at_login();
+                let result = self.saved.remove(command);
+                self.report(result);
+                self.update_at_login(before);
+                self.failures.remove(&command);
+                // Its entry is gone, so a hidden terminal could not be reached.
+                for tab in self.tabs.iter_mut().filter(|t| t.saved_id() == Some(command)) {
+                    tab.hidden = false;
+                }
+                self.set_kept(command, false);
+            }
+            Request::MoveTab { id, before } => move_before(&mut self.tabs, id, before, |t| t.id),
+            Request::MoveCommand { command, before } => {
+                let result = self.saved.move_command(command, before);
+                self.report(result);
+            }
+            Request::ToggleFolder { folder } => {
+                let result = self.saved.toggle_folder(&folder);
+                self.report(result);
+            }
+            Request::Shutdown => {
+                self.tabs.iter().for_each(|t| t.session.close());
+                // Let them end by themselves before the service manager steps in.
+                thread::sleep(Duration::from_millis(200));
+                self.quit = true;
+            }
+        }
+    }
+
+    fn report(&self, result: io::Result<()>) {
+        if let Err(error) = result {
+            self.problem(format!("Could not save: {error}"));
+        }
+    }
+
+    fn elapsed(&mut self, timer: Timer) {
+        match timer {
+            Timer::Name { tab, serial } => {
+                if let Some(tab) = self.tab(tab)
+                    && tab.running()
+                    && tab.serial == serial
+                {
+                    tab.command = tab.current.clone();
+                }
+            }
+            Timer::RunAgain { tab } => {
+                if let Some(tab) = self.tab(tab)
+                    && let Some(command) = &tab.command
+                {
+                    let mode = *tab.session.screen().term.mode();
+                    // Ctrl+E, Ctrl+U: drop anything half typed.
+                    let mut bytes = b"\x05\x15".to_vec();
+                    bytes.extend(paste(command, mode));
+                    bytes.push(b'\r');
+                    tab.session.write(bytes);
+                }
+            }
+            Timer::Retry { tab, session } => {
+                if self.tab(tab).is_some_and(|t| t.session_number == session) {
+                    self.start_again(tab);
+                }
+            }
+            Timer::Poll => {
+                for index in 0..self.tabs.len() {
+                    self.poll(index);
+                }
+                self.after(POLL, Timer::Poll);
+            }
+        }
+    }
+
+    fn note(&mut self, index: usize, note: Note) {
+        let dark = self.dark;
+        let tab = &mut self.tabs[index];
+        match note {
+            Note::Engine(Event::Title(title)) => match tab.session.parse_report(&title) {
+                Some(Report::Start(command)) => self.started(index, command),
+                Some(Report::End(status)) => self.ended(index, status),
+                None => (),
+            },
+            // Answered here, as there may be no window to do it.
+            Note::Engine(Event::PtyWrite(text)) => tab.session.write(text),
+            Note::Engine(Event::ColorRequest(color, format)) => {
+                let color = Palette::new(dark).index(color, tab.session.screen().term.colors());
+                tab.session.write(format(color));
+            }
+            Note::Engine(Event::TextAreaSizeRequest(format)) => {
+                let size = {
+                    let term = &tab.session.screen().term;
+                    WindowSize {
+                        num_cols: term.columns() as u16,
+                        num_lines: term.screen_lines() as u16,
+                        cell_width: 8,
+                        cell_height: 16,
+                    }
+                };
+                tab.session.write(format(size));
+            }
+            Note::Engine(_) => (),
+            Note::Exited(status) if tab.saved.is_some() => self.finished(index, status),
+            Note::Exited(_) => {
+                let id = tab.id;
+                self.close(id);
+            }
+        }
+    }
+
+    // ---- Terminals -------------------------------------------------------
+
+    fn spawn(
+        &mut self,
+        tab: u64,
+        folder: &Path,
+        command: Option<&str>,
+        size: Size,
+    ) -> io::Result<(Session, u64)> {
+        let number = self.number();
+        let tx = self.tx.clone();
+        let session = Session::spawn(tab, folder, command, size, move |note| {
+            let _ = tx.send(Message::Note(number, note));
+        })?;
+        Ok((session, number))
+    }
+
+    fn open(&mut self, folder: PathBuf, saved: Option<Command>) {
+        let id = self.number();
+        // Most likely the window will show it as large as the others.
+        let size = self.selected.and_then(|s| self.tab(s)).map(|t| t.size);
+        let size = size.unwrap_or(Size { cols: 80, lines: 24 });
+        let command = saved.as_ref().map(|s| s.command.clone());
+        let (session, session_number) = match self.spawn(id, &folder, command.as_deref(), size) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                self.problem(format!("Could not open the terminal: {error}"));
+                return;
+            }
+        };
+        self.tabs.push(Tab {
+            id,
+            session,
+            session_number,
+            size,
+            status: if saved.is_some() { Status::Running } else { Status::Idle },
+            serial: 0,
+            command,
+            current: None,
+            custom_name: None,
+            stops: 0,
+            restarting: false,
+            saved,
+            started: Instant::now(),
+            folder: Some(folder),
+            hidden: false,
+        });
+        self.select = Some(id);
+    }
+
+    fn close(&mut self, id: u64) {
+        self.tabs.retain(|t| t.id != id);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+    }
+
+    fn started(&mut self, index: usize, command: Option<String>) {
+        let tab = &mut self.tabs[index];
+        tab.serial += 1;
+        tab.stops = 0;
+        tab.current = command;
+        tab.status = Status::Running;
+        let timer = Timer::Name { tab: tab.id, serial: tab.serial };
+        self.after(NAMING_DELAY, timer);
+    }
+
+    fn ended(&mut self, index: usize, status: i32) {
+        let tab = &mut self.tabs[index];
+        // The prompt also comes back after an empty line.
+        if !tab.running() {
+            return;
+        }
+        let id = tab.id;
+        // 130 is Ctrl+C.
+        let wanted = tab.stops > 0 || tab.restarting || status == 130;
+        let failed = status != 0 && !wanted;
+        tab.status = if failed { Status::Failed(status) } else { Status::Idle };
+        tab.stops = 0;
+        if failed && tab.current.is_some() {
+            tab.command = tab.current.clone();
+        }
+        if std::mem::take(&mut tab.restarting) {
+            self.after(PROMPT_DELAY, Timer::RunAgain { tab: id });
+        } else if failed {
+            let title = format!("“{}” failed", tab.name());
+            self.notice(title, format!("Exit code {status}"), Some(id));
+        }
+    }
+
+    /// Shells without the hook: we only know whether something is running.
+    fn poll(&mut self, index: usize) {
+        let tab = &self.tabs[index];
+        if tab.session.hooked || tab.saved.is_some() {
+            return;
+        }
+        match (tab.session.foreground(), tab.running()) {
+            (Some(pgrp), false) => {
+                let command = std::fs::read(format!("/proc/{pgrp}/cmdline"))
+                    .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").trim().to_owned());
+                self.started(index, command.ok().filter(|c| !c.is_empty()));
+            }
+            (None, true) => self.ended(index, 0),
+            _ => (),
+        }
+    }
+
+    /// The user wants it stopped, so keep alive must not bring it back.
+    fn stop(&mut self, id: u64) {
+        self.release(id);
+        let Some(tab) = self.tab(id) else { return };
+        tab.restarting = false;
+        if tab.status == Status::Waiting {
+            self.close(id);
+        } else {
+            tab.interrupt();
+        }
+    }
+
+    fn restart(&mut self, id: u64) {
+        let Some(tab) = self.tab(id) else { return };
+        match tab.status {
+            Status::Waiting => self.start_again(id),
+            Status::Running => {
+                // Pressed again because the command ignores the signal: insist.
+                tab.restarting = true;
+                tab.interrupt();
+            }
+            _ => self.after(Duration::ZERO, Timer::RunAgain { tab: id }),
+        }
+    }
+
+    // ---- Saved commands --------------------------------------------------
+
+    /// Start a saved command, or go to it when it is already running.
+    fn launch(&mut self, id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.saved_id() == Some(id)) {
+            tab.hidden = false;
+            self.select = Some(tab.id);
+            return;
+        }
+        let Some(command) = self.saved.commands.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        let Some(folder) = self.folder_of(&command) else { return };
+        self.failures.remove(&id);
+        self.retries.remove(&id);
+        if command.keep_alive {
+            self.kept.insert(id);
+        }
+        self.open(folder, Some(command));
+    }
+
+    fn launch_at_login(&mut self) {
+        let ids: Vec<_> =
+            self.saved.commands.iter().filter(|c| c.at_login).map(|c| c.id).collect();
+        for id in ids {
+            self.launch(id);
+        }
+    }
+
+    /// The service only needs to start at login while some command does.
+    fn update_at_login(&self, before: bool) {
+        let now = self.saved.any_at_login();
+        if now != before {
+            let _ = self.at_login.send(now);
+        }
+    }
+
+    fn folder_of(&self, command: &Command) -> Option<PathBuf> {
+        let folder = expand(&command.folder);
+        if folder.is_dir() {
+            return Some(folder);
+        }
+        self.problem(format!("“{}”: folder {} does not exist", command.name(), command.folder));
+        None
+    }
+
+    /// Stop bringing the command of this terminal back.
+    fn release(&mut self, id: u64) {
+        if let Some(saved) = self.tab(id).and_then(|t| t.saved_id()) {
+            self.kept.remove(&saved);
+        }
+    }
+
+    /// Pause or resume keep alive, leaving a running command alone.
+    fn set_kept(&mut self, command: u64, keep: bool) {
+        if keep {
+            self.kept.insert(command);
+            return;
+        }
+        self.kept.remove(&command);
+        self.tabs.retain(|t| t.saved_id() != Some(command) || t.status != Status::Waiting);
+    }
+
+    fn put_command(&mut self, command: Command) {
+        let id = command.id;
+        let before = self.saved.commands.iter().find(|c| c.id == id).map(|c| c.keep_alive);
+        let keep = command.keep_alive;
+        let at_login = self.saved.any_at_login();
+        let result = self.saved.put(command);
+        self.report(result);
+        self.update_at_login(at_login);
+        // Only a change of the switch matters: a paused command stays paused.
+        let open = self.tabs.iter().any(|t| t.saved_id() == Some(id));
+        if open && before.is_some_and(|b| b != keep) {
+            self.set_kept(id, keep);
+        }
+        let new = self.saved.commands.iter().find(|c| c.id == id).cloned();
+        for tab in self.tabs.iter_mut().filter(|t| t.saved_id() == Some(id)) {
+            tab.saved = new.clone().or(tab.saved.take());
+        }
+    }
+
+    /// Run the command of an ended terminal again, in its place.
+    fn start_again(&mut self, id: u64) {
+        let Some(tab) = self.tab(id) else { return };
+        let (Some(command), size) = (tab.saved.clone(), tab.size) else { return };
+        let spawned = self.folder_of(&command).and_then(|folder| {
+            self.spawn(id, &folder, Some(&command.command), size)
+                .map_err(|e| self.problem(format!("“{}”: {e}", command.name())))
+                .ok()
+        });
+        let client = self.client.clone();
+        let Some(tab) = self.tab(id) else { return };
+        let Some((session, number)) = spawned else {
+            self.release(id);
+            self.close(id);
+            return;
+        };
+        if let Some(client) = client.filter(|c| tab.session.is_watched_by(c)) {
+            session.watch(&client);
+        }
+        tab.session = session;
+        tab.session_number = number;
+        tab.command = Some(command.command);
+        tab.status = Status::Running;
+        tab.stops = 0;
+        tab.restarting = false;
+        tab.started = Instant::now();
+    }
+
+    /// The command of a one-command terminal ended: so does the terminal.
+    fn finished(&mut self, index: usize, status: i32) {
+        let tab = &mut self.tabs[index];
+        let (id, session) = (tab.id, tab.session_number);
+        let Some(command) = tab.saved.clone() else { return };
+        if tab.restarting {
+            self.start_again(id);
+            return;
+        }
+        let wanted = tab.stops > 0 || status == 130;
+        let steady = tab.started.elapsed() >= STEADY;
+        let tail = tab.session.tail(3);
+        let kept = self.kept.contains(&command.id);
+        if kept && steady {
+            self.retries.remove(&command.id);
+        }
+        let retries = self.retries.get(&command.id).copied().unwrap_or(0);
+
+        if status != 0 && !wanted {
+            let reason =
+                if tail.is_empty() { format!("Exit code {status}") } else { tail };
+            if !kept {
+                self.notice(format!("“{}” failed", command.name()), reason.clone(), None);
+            } else if retries + 1 == NOTIFY_AFTER {
+                // Bringing it back is routine: only tell when it does not help.
+                let title = format!("“{}” keeps stopping", command.name());
+                self.notice(title, reason.clone(), None);
+            }
+            self.failures.insert(command.id, reason);
+        } else {
+            self.failures.remove(&command.id);
+        }
+        if !kept {
+            self.close(id);
+            return;
+        }
+
+        // Keep the output in view meanwhile.
+        self.tabs[index].status = Status::Waiting;
+        self.retries.insert(command.id, retries + 1);
+        let delay = (1 << retries.min(5)).min(MAX_RETRY_SECS);
+        self.after(Duration::from_secs(delay), Timer::Retry { tab: id, session });
+    }
+
+    /// The window knows whether the user is looking. Without one, tell the desktop.
+    fn notice(&self, title: String, body: String, tab: Option<u64>) {
+        if self.client.is_some() {
+            self.reply(&Reply::Notice { title, body, tab });
+        } else {
+            notify_desktop(&title, &body);
+        }
+    }
+}
+
+fn start_at_login(on: bool) -> io::Result<()> {
+    let systemctl = |action: &str| {
+        Process::new("systemctl").args(["--user", action, "covo.service"]).output()
+    };
+    // Changing it makes systemd reload everything: avoid it when there is no need.
+    if systemctl("is-enabled")?.status.success() == on {
+        return Ok(());
+    }
+    let output = systemctl(if on { "enable" } else { "disable" })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
+}
+
+fn notify_desktop(title: &str, body: &str) {
+    let quote = |text: &str| {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"))
+    };
+    // The body may have markup.
+    let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let child = Process::new("gdbus")
+        .args(["call", "--session", "--dest", "org.freedesktop.Notifications"])
+        .args(["--object-path", "/org/freedesktop/Notifications"])
+        .args(["--method", "org.freedesktop.Notifications.Notify", "Covo", "0", "dev.covo.Covo"])
+        .args([&quote(title), &quote(&body), "[]"])
+        .args(["{\"desktop-entry\": <\"dev.covo.Covo\">}", "--", "-1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        thread::spawn(move || child.wait());
+    }
+}

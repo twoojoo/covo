@@ -1,0 +1,18 @@
+[Unit]
+Description=Covo: terminals and commands in the background
+# Everything stops at logout.
+PartOf=graphical-session.target
+# At login, wait for the desktop: commands may need its environment.
+After=graphical-session.target
+
+[Service]
+ExecStart=@BIN@
+# If the kernel kills one program for lack of memory, spare all the others.
+OOMPolicy=continue
+# Shells ignore SIGTERM.
+SendSIGHUP=yes
+TimeoutStopSec=5
+
+# Enabled by Covo itself, only while some saved command starts at login.
+[Install]
+WantedBy=graphical-session.target

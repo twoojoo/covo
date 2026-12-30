@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Covo
+Comment=All your terminals in one place
+Exec=@BIN@
+Icon=dev.covo.Covo
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;commands;background;
+StartupNotify=true
+Actions=new-tab;
+
+[Desktop Action new-tab]
+Name=New terminal
+Exec=@BIN@ --new-tab
