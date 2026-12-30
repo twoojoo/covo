@@ -16,7 +16,7 @@ Alacritty's engine (`alacritty_terminal`).
 - **Projects** group terminals and commands: the sidebar shows one at a time, chosen from the
   selector at the top. **☆** makes one from the current terminal's folder; what is in no
   project goes under **Other**. New terminals open in the
-  folder of the project in view.
+  folder of the project in view. At first there is only **Home**, for the home folder.
 - In the selector each project has the number of its terminals and a dot for the worst state
   inside, with the name of what failed. While something is wrong in another project the
   selector itself has a dot: red until that command works or is closed.

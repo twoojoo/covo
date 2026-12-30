@@ -112,6 +112,7 @@ impl Saved {
                 problem = Some(format!("{}: {error}", aside.display()));
                 Self::default()
             }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::first(),
             Err(_) => Self::default(),
         };
         saved.path = path;
@@ -130,6 +131,12 @@ impl Saved {
             command.project = command.project.filter(|p| known.contains(p));
         }
         (saved, problem)
+    }
+
+    /// What there is before anything is saved.
+    fn first() -> Self {
+        let home = Project { id: 1, name: "Home".into(), folder: "~".into() };
+        Self { projects: vec![home], ..Default::default() }
     }
 
     /// The file as it was stays next to the new one.
@@ -306,7 +313,21 @@ mod tests {
         let (last, _) = Saved::load(path.clone());
         assert_eq!(last.commands.len(), 1);
         assert_eq!(last.commands[0].name(), "tre");
-        assert!(last.projects.is_empty());
+        assert_eq!(last.projects.len(), 1);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn starts_with_home() {
+        let path = file("first");
+        let (mut saved, problem) = Saved::load(path.clone());
+        assert!(problem.is_none() && saved.commands.is_empty());
+        let projects: Vec<_> = saved.projects.iter().map(|p| (p.id, p.name.as_str())).collect();
+        assert_eq!(projects, [(1, "Home")]);
+        assert_eq!(expand(&saved.projects[0].folder), home());
+        // Once deleted, it does not come back.
+        saved.remove_project(1).unwrap();
+        assert!(Saved::load(path.clone()).0.projects.is_empty());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

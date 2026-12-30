@@ -591,7 +591,10 @@ impl Covo {
         if !self.loaded.get() {
             let front = state.tabs.iter().find(|t| Some(t.id) == state.selected);
             let last = load_project().filter(|id| exists(*id));
-            self.project.set(last.unwrap_or(front.and_then(|t| t.project)));
+            let project = last.unwrap_or(front.and_then(|t| t.project));
+            // Better a project than nothing.
+            let first = state.projects.first().filter(|_| !sidebar::has_other(&state));
+            self.project.set(project.or(first.map(|p| p.id)));
         } else if let Some(new) = new {
             // Just made by the user.
             self.set_project(Some(new.id));

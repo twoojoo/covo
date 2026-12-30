@@ -857,11 +857,15 @@ fn project_name(state: &State, id: Option<u64>) -> &str {
     state.projects.iter().find(|p| Some(p.id) == id).map_or("Other", |p| &p.name)
 }
 
+/// Whether anything is in no project.
+pub(super) fn has_other(state: &State) -> bool {
+    state.tabs.iter().any(|t| t.project.is_none())
+        || state.commands.iter().any(|c| c.project.is_none())
+}
+
 /// What is in no project comes last, if there is any or it is in view.
 fn listed_projects(state: &State, current: Option<u64>) -> Vec<Option<u64>> {
-    let other = current.is_none()
-        || state.tabs.iter().any(|t| t.project.is_none())
-        || state.commands.iter().any(|c| c.project.is_none());
+    let other = current.is_none() || has_other(state);
     state.projects.iter().map(|p| Some(p.id)).chain(other.then_some(None)).collect()
 }
 
