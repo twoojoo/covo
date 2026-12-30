@@ -24,6 +24,9 @@ pub struct Command {
     /// Start it when the user logs in.
     #[serde(default)]
     pub at_login: bool,
+    /// Tell the user when it ends well. Failures are told anyway.
+    #[serde(default)]
+    pub notify: bool,
     #[serde(default)]
     pub project: Option<u64>,
 }

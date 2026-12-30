@@ -14,8 +14,9 @@ use crate::saved::{Command, Project};
 /// Raise when old and new cannot work together. The daemon keeps running across
 /// updates, so they do meet: prefer adding optional fields.
 pub const PROTOCOL: u32 = 1;
-/// Raise when adding requests: older daemons ignore the ones they do not know.
-pub const REVISION: u32 = 3;
+/// Raise when adding requests or settings: older daemons ignore the ones they do not know.
+/// 4 added `Command::notify`.
+pub const REVISION: u32 = 4;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';

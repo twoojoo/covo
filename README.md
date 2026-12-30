@@ -41,9 +41,12 @@ Alacritty's engine (`alacritty_terminal`).
 - **Start at login**, in the command's dialog: it starts when you log in, without opening
   the window. If you stop it, it stays stopped until the next login. With keep alive it
   retries until the network is ready.
+- **Notify when done**, in the command's dialog: a notification tells when it ends well and how
+  long it took. Not for commands kept alive, nor when you stop them yourself.
 - Projects, commands and settings are kept in `~/.config/covo/saved.json`. Folders saved with
   earlier versions become projects; the file as it was stays in `saved.json.before-projects`.
-- A notification tells you when a command fails while you are not looking.
+- A notification tells you when a command fails, unless you are looking at its terminal. Saved
+  commands always tell.
 
 | Keys | Action |
 |---|---|

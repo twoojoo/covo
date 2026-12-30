@@ -838,6 +838,7 @@ impl Daemon {
         }
         let wanted = tab.stops > 0 || status == 130;
         let steady = tab.started.elapsed() >= STEADY;
+        let took = format!("Took {}", duration(tab.started.elapsed()));
         let tail = tab.session.tail(3);
         let kept = self.kept.contains(&command.id);
         if kept && steady {
@@ -857,6 +858,9 @@ impl Daemon {
             }
             self.failures.insert(command.id, reason);
         } else {
+            if command.notify && !wanted && !kept {
+                self.notice(format!("“{}” finished", command.name()), took, None);
+            }
             self.failures.remove(&command.id);
         }
         if !kept {
@@ -878,6 +882,16 @@ impl Daemon {
         } else {
             notify_desktop(&title, &body);
         }
+    }
+}
+
+/// The two largest units are enough.
+fn duration(time: Duration) -> String {
+    let secs = time.as_secs();
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, _) => format!("{h} h {m} min"),
     }
 }
 
@@ -913,5 +927,19 @@ fn notify_desktop(title: &str, body: &str) {
         .spawn();
     if let Ok(mut child) = child {
         thread::spawn(move || child.wait());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        let text = |secs| duration(Duration::from_secs(secs));
+        assert_eq!(text(0), "0 s");
+        assert_eq!(text(59), "59 s");
+        assert_eq!(text(723), "12 min 3 s");
+        assert_eq!(text(7384), "2 h 3 min");
     }
 }

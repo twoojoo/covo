@@ -565,14 +565,11 @@ impl Covo {
     }
 
     fn notice(&self, title: &str, body: &str, tab: Option<u64>) {
-        let active = self.window.is_active();
-        if active && tab.is_some() && self.selected().map(|t| t.id) == tab {
+        let looking = tab.is_some() && self.selected().map(|t| t.id) == tab;
+        if looking && self.window.is_active() {
             return;
         }
-        if active && tab.is_none() {
-            self.toast(&format!("{title}: {}", body.lines().last().unwrap_or_default()));
-            return;
-        }
+        // Even with the window in front: the user may have left the desk, and this one stays.
         let note = gio::Notification::new(title);
         note.set_body(Some(body));
         if let Some(id) = tab {
@@ -1087,6 +1084,25 @@ impl Covo {
             .active(command.at_login)
             .build();
         group.add(&at_login);
+        let supported = self.revision.get() >= 4;
+        let notify = adw::SwitchRow::builder()
+            .title("Notify when done")
+            .subtitle(if supported {
+                "Failures are always notified"
+            } else {
+                "To use it, finish the update: Menu > Stop everything and quit"
+            })
+            .active(command.notify)
+            .build();
+        // What is kept alive is never done.
+        let check_notify = glib::clone!(
+            #[weak]
+            notify,
+            move |keep: &adw::SwitchRow| notify.set_sensitive(supported && !keep.is_active())
+        );
+        check_notify(&keep);
+        keep.connect_active_notify(check_notify);
+        group.add(&notify);
 
         let heading = if new { "Save a command" } else { "Edit command" };
         let dialog = adw::AlertDialog::new(Some(heading), None);
@@ -1138,6 +1154,7 @@ impl Covo {
                         folder: folder.text().trim().to_owned(),
                         keep_alive: keep.is_active(),
                         at_login: at_login.is_active(),
+                        notify: notify.is_active(),
                         project: command.project,
                     },
                 }),
