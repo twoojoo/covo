@@ -2,6 +2,9 @@
 name = "covo"
 version = "0.1.0"
 edition = "2024"
+description = "All your terminals in one place: a native GNOME terminal manager"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/twoojoo/covo"
 
 # The daemon and the window share this library. It must not use GTK, so that the
 # daemon stays small and does not load it.

@@ -1,7 +1,10 @@
-# Covo
+<p align="center"><img src="data/dev.covo.Covo.svg" width="128" alt=""></p>
+<h1 align="center">Covo</h1>
 
 All your terminals in one place. A native GNOME app: Rust, GTK4/libadwaita and
 Alacritty's engine (`alacritty_terminal`).
+
+![Covo with a few terminals in the sidebar and saved commands below](docs/screenshot.png)
 
 - **+** opens a terminal. The sidebar lists them all with their state: green running,
   hollow idle, red failed.
@@ -64,3 +67,11 @@ missing they are downloaded into `.sysroot/`, without touching the system.
 - Names, exit codes and running again work with bash (`data/hook.bash`, loaded after
   `~/.bashrc`). With other shells Covo only sees whether something is running.
 - Commands with a leading space, hidden from the history, do not name the terminal.
+
+## License
+
+Copyright (C) 2026 twoojoo
+
+Covo is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License](LICENSE) as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version. It comes with no warranty.
