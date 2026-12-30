@@ -6,20 +6,25 @@ use std::sync::Arc;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 use gtk::{gdk, gio, glib, graphene, pango};
 
 use covo_core::colors::Palette;
 use covo_core::session::paste;
 
+use crate::find::{self, Link};
 use crate::keys;
 use crate::remote::Remote;
 
 const PAD: f32 = 8.;
+/// Text being looked for: all of it, and the one in turn.
+const FOUND: gdk::RGBA = gdk::RGBA::new(0.96, 0.76, 0.07, 0.35);
+const FOUND_CURRENT: gdk::RGBA = gdk::RGBA::new(1., 0.47, 0., 0.65);
 
 #[derive(Clone, Copy)]
 struct Metrics {
@@ -56,6 +61,18 @@ mod imp {
         pub(super) reported: Cell<Option<u8>>,
         pub(super) last_cell: Cell<(usize, usize)>,
         pub(super) menu: RefCell<Option<gtk::PopoverMenu>>,
+        /// Times the system's font size.
+        pub(super) zoom: Cell<f64>,
+        /// What is looked for. The match in turn is the selection, which keeps its place
+        /// as output comes.
+        pub(super) search: RefCell<Option<(String, RegexSearch)>>,
+        pub(super) links: RefCell<RegexSearch>,
+        pub(super) pointer: Cell<Option<(f64, f64)>>,
+        pub(super) ctrl: Cell<bool>,
+        /// Under the pointer while Ctrl is held.
+        pub(super) link: RefCell<Option<Link>>,
+        /// Pressed with Ctrl, opened on release.
+        pub(super) pressed_link: RefCell<Option<Link>>,
     }
 
     impl Default for TermView {
@@ -73,6 +90,13 @@ mod imp {
                 reported: Cell::default(),
                 last_cell: Cell::default(),
                 menu: RefCell::default(),
+                zoom: Cell::new(1.),
+                search: RefCell::default(),
+                links: RefCell::new(find::links()),
+                pointer: Cell::default(),
+                ctrl: Cell::default(),
+                link: RefCell::default(),
+                pressed_link: RefCell::default(),
             }
         }
     }
@@ -171,10 +195,7 @@ impl TermView {
         style.connect_monospace_font_name_notify(glib::clone!(
             #[weak(rename_to = view)]
             self,
-            move |_| {
-                view.imp().metrics.set(None);
-                view.queue_resize();
-            }
+            move |_| view.font_changed()
         ));
 
         self.setup_keyboard();
@@ -197,6 +218,130 @@ impl TermView {
                 view.queue_draw();
             }
         ));
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        self.imp().zoom.set(zoom);
+        self.font_changed();
+    }
+
+    fn font_changed(&self) {
+        self.imp().metrics.set(None);
+        self.queue_resize();
+    }
+
+    // ---- Search ----------------------------------------------------------
+
+    /// Look for a text from the match in turn, or from the bottom, going up.
+    /// Returns whether it is there; so does `find_next`.
+    pub fn find(&self, query: &str) -> bool {
+        let search = find::text(query).map(|regex| (query.to_owned(), regex));
+        let empty = search.is_none();
+        self.imp().search.replace(search);
+        if empty {
+            self.session().term.lock().selection = None;
+            self.refresh();
+            return true;
+        }
+        self.find_from(false, Direction::Left)
+    }
+
+    pub fn is_finding(&self, query: &str) -> bool {
+        self.imp().search.borrow().as_ref().is_some_and(|(q, _)| q == query)
+    }
+
+    pub fn find_next(&self, older: bool) -> bool {
+        self.find_from(true, if older { Direction::Left } else { Direction::Right })
+    }
+
+    /// `skip` leaves out the match in turn. Past either end, start again from the other.
+    fn find_from(&self, skip: bool, direction: Direction) -> bool {
+        let session = self.session();
+        let mut search = self.imp().search.borrow_mut();
+        let Some((_, regex)) = &mut *search else { return true };
+        let mut term = session.term.lock();
+        let current = term.selection.as_ref().and_then(|s| s.to_range(&term));
+        let origin = match current {
+            Some(range) if !skip => range.start,
+            Some(range) if direction == Direction::Left => range.start.sub(&*term, Boundary::None, 1),
+            Some(range) => range.end.add(&*term, Boundary::None, 1),
+            None => {
+                let bottom = term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32;
+                Point::new(Line(bottom), term.last_column())
+            }
+        };
+        let side = if direction == Direction::Left { Side::Left } else { Side::Right };
+        let found = term.search_next(regex, origin, direction, side, None);
+        term.selection = found.as_ref().map(|found| {
+            let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
+            selection.update(*found.end(), Side::Right);
+            selection
+        });
+        if let Some(found) = &found {
+            let line = found.start().line.0;
+            let offset = term.grid().display_offset() as i32;
+            let lines = term.screen_lines() as i32;
+            // With some context around when it must scroll.
+            if !(0..lines).contains(&(line + offset)) {
+                term.scroll_display(Scroll::Delta(lines / 2 - line - offset));
+            }
+        }
+        drop(term);
+        drop(search);
+        self.refresh();
+        found.is_some()
+    }
+
+    /// The match in turn stays selected, ready to be copied.
+    pub fn end_find(&self) {
+        self.imp().search.take();
+        self.queue_draw();
+    }
+
+    // ---- Links -----------------------------------------------------------
+
+    fn link_at(&self, x: f64, y: f64) -> Option<Link> {
+        // Not the closest cell: clicking far from the text must do nothing.
+        let m = self.imp().metrics.get()?;
+        let col = ((x as f32 - PAD) / m.width).floor();
+        let line = ((y as f32 - PAD) / m.height).floor();
+        let session = self.session();
+        let term = session.term.lock();
+        if col < 0. || line < 0. || col >= term.columns() as f32 || line >= term.screen_lines() as f32
+        {
+            return None;
+        }
+        let line = Line(line as i32 - term.grid().display_offset() as i32);
+        find::link_at(&term, Point::new(line, Column(col as usize)), &mut self.imp().links.borrow_mut())
+    }
+
+    /// The pointer, Ctrl or the contents changed.
+    fn update_link(&self) {
+        let imp = self.imp();
+        let pointer = imp.pointer.get().filter(|_| imp.ctrl.get());
+        let link = pointer.and_then(|(x, y)| self.link_at(x, y));
+        if *imp.link.borrow() == link {
+            return;
+        }
+        self.set_cursor_from_name(Some(if link.is_some() { "pointer" } else { "text" }));
+        let address = link.as_ref().filter(|l| l.disguised).map(|l| l.uri.as_str());
+        self.set_tooltip_text(address);
+        imp.link.replace(link);
+        self.queue_draw();
+    }
+
+    fn set_ctrl(&self, held: bool) {
+        self.imp().ctrl.set(held);
+        self.update_link();
+    }
+
+    fn open_link(&self, link: &Link) {
+        let window = self.root().and_downcast::<gtk::Window>();
+        gtk::UriLauncher::new(&link.uri).launch(window.as_ref(), gio::Cancellable::NONE, |result| {
+            if let Err(error) = result {
+                eprintln!("cannot open the link: {error}");
+            }
+        });
     }
 
     // ---- Input -----------------------------------------------------------
@@ -226,6 +371,15 @@ impl TermView {
             glib::Propagation::Proceed,
             move |_, key, _, mods| view.key_pressed(key, mods)
         ));
+        controller.connect_key_released(glib::clone!(
+            #[weak(rename_to = view)]
+            self,
+            move |_, key, _, _| {
+                if is_ctrl(key) {
+                    view.set_ctrl(false);
+                }
+            }
+        ));
         self.add_controller(controller);
 
         let focus = gtk::EventControllerFocus::new();
@@ -243,6 +397,10 @@ impl TermView {
     }
 
     fn key_pressed(&self, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        // The state of an event is from just before it.
+        if is_ctrl(key) {
+            self.set_ctrl(true);
+        }
         let session = self.session();
         let mode = *session.term.lock().mode();
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -286,6 +444,8 @@ impl TermView {
             self.imp().im.focus_in();
         } else {
             self.imp().im.focus_out();
+            // Its release will not be seen here.
+            self.set_ctrl(false);
         }
         if session.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
             session.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
@@ -346,6 +506,14 @@ impl TermView {
             self,
             move |controller, x, y| view.moved(controller.current_event_state(), x, y)
         ));
+        motion.connect_leave(glib::clone!(
+            #[weak(rename_to = view)]
+            self,
+            move |_| {
+                view.imp().pointer.set(None);
+                view.update_link();
+            }
+        ));
         self.add_controller(motion);
 
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
@@ -396,6 +564,15 @@ impl TermView {
         let button = gesture.current_button();
         let mode = *session.term.lock().mode();
 
+        // Before the program running inside, which could not open it anyway.
+        if button == 1 && state.contains(gdk::ModifierType::CONTROL_MASK) {
+            let link = self.link_at(x, y);
+            if link.is_some() {
+                self.imp().pressed_link.replace(link);
+                return;
+            }
+        }
+
         // Programs that use the mouse get it, unless Shift is held.
         if mode.intersects(TermMode::MOUSE_MODE) && !state.contains(gdk::ModifierType::SHIFT_MASK) {
             if (1..=3).contains(&button) {
@@ -433,6 +610,11 @@ impl TermView {
     }
 
     fn moved(&self, state: gdk::ModifierType, x: f64, y: f64) {
+        self.imp().pointer.set(Some((x, y)));
+        self.set_ctrl(state.contains(gdk::ModifierType::CONTROL_MASK));
+        if self.imp().pressed_link.borrow().is_some() {
+            return;
+        }
         let session = self.session();
         let (col, line, side) = self.cell_at(x, y);
         let mut term = session.term.lock();
@@ -467,6 +649,12 @@ impl TermView {
     }
 
     fn released(&self, x: f64, y: f64) {
+        if let Some(link) = self.imp().pressed_link.take() {
+            if self.link_at(x, y).is_some_and(|l| l.uri == link.uri) {
+                self.open_link(&link);
+            }
+            return;
+        }
         if let Some(code) = self.imp().reported.take() {
             let (col, line, _) = self.cell_at(x, y);
             self.report_mouse(code, gdk::ModifierType::empty(), col, line, false);
@@ -542,6 +730,9 @@ impl TermView {
     pub fn refresh(&self) {
         self.session().clear_dirty();
         self.sync_scrollbar();
+        if self.imp().ctrl.get() {
+            self.update_link();
+        }
         self.queue_draw();
     }
 
@@ -577,6 +768,12 @@ impl TermView {
         let layouts: Vec<_> = (0..4)
             .map(|i| {
                 let mut font = pango::FontDescription::from_string(&name);
+                let size = font.size() as f64 * self.imp().zoom.get();
+                if font.is_size_absolute() {
+                    font.set_absolute_size(size);
+                } else {
+                    font.set_size(size.round() as i32);
+                }
                 if i & 1 != 0 {
                     font.set_weight(pango::Weight::Bold);
                 }
@@ -627,7 +824,17 @@ impl TermView {
         let selection = content.selection;
 
         let [r, g, b, a] = palette.selection;
-        let selection_color = gdk::RGBA::new(r, g, b, a);
+        let mut selection_color = gdk::RGBA::new(r, g, b, a);
+        let mut found = Vec::new();
+        if let Some((_, regex)) = &mut *self.imp().search.borrow_mut() {
+            selection_color = FOUND_CURRENT;
+            for m in find::visible(&term, regex) {
+                // The one in turn has its own colour.
+                if !selection.is_some_and(|s| s.contains(*m.start())) {
+                    found.extend(find::spans(&term, *m.start(), *m.end()));
+                }
+            }
+        }
 
         let default_bg = palette.resolve(
             alacritty_terminal::vte::ansi::Color::Named(
@@ -752,6 +959,11 @@ impl TermView {
         if let Some((l, from, to)) = selected {
             fill(l, from, to, &selection_color);
         }
+        for (line, from, to) in found {
+            if (0..lines as i32).contains(&(line + offset)) {
+                fill(line + offset, from, to, &FOUND);
+            }
+        }
 
         let layouts = self.imp().layouts.borrow();
         let text_at = |col: usize, line: i32, font: usize, text: &str, color: &gdk::RGBA| {
@@ -774,6 +986,14 @@ impl TermView {
             }
             if style.strike {
                 snapshot.append_color(&color, &rect(left(*from), y + m.ascent * 0.7, width, 1.));
+            }
+        }
+
+        if let Some(link) = &*self.imp().link.borrow() {
+            for (line, from, to) in &link.spans {
+                let y = PAD + (line + offset) as f32 * m.height + m.ascent + 2.;
+                let width = left(*to) - left(*from);
+                snapshot.append_color(&rgba(palette.fg), &rect(left(*from), y, width, 1.));
             }
         }
 
@@ -816,6 +1036,10 @@ impl TermView {
             m.height as i32,
         ));
     }
+}
+
+fn is_ctrl(key: gdk::Key) -> bool {
+    matches!(key, gdk::Key::Control_L | gdk::Key::Control_R)
 }
 
 fn rgba(c: Rgb) -> gdk::RGBA {

@@ -5,8 +5,17 @@
 .terminal-row { padding: 6px 2px; }
 .terminal-row .close { min-width: 24px; min-height: 24px; padding: 0; opacity: 0; }
 .terminal-row .keep { min-width: 24px; min-height: 24px; padding: 0; margin-left: -6px; }
+/* Until they are seen, they leave their room to the name. */
+.terminal-row > .close { margin-left: -24px; }
 row:hover .terminal-row .close, .terminal-row .close:focus-visible { opacity: 1; }
+row:hover .terminal-row > .close, .terminal-row > .close:focus-visible { margin-left: 0; }
 row.drop-before { box-shadow: inset 0 2px @accent_color; }
 row.drop-after { box-shadow: inset 0 -2px @accent_color; }
 .sortable:drop(active) { box-shadow: none; }
 popover.menu label.title { padding-left: 12px; margin-left: 0; }
+.selector > button { padding: 5px 10px; }
+row.current { background: alpha(currentColor, 0.1); }
+row.current:hover { background: alpha(currentColor, 0.13); }
+popover.projects .choice { padding: 6px 12px; font-weight: normal; }
+popover.projects .terminal-row { padding: 1px 0; }
+popover.projects list { padding: 4px 0; }

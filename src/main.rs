@@ -1,6 +1,8 @@
+mod find;
 mod keys;
 mod remote;
 mod summon;
+mod switcher;
 mod view;
 mod window;
 

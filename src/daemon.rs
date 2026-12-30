@@ -76,6 +76,8 @@ struct Tab {
     /// Last known one: it cannot be asked any more once the process ended.
     folder: Option<PathBuf>,
     hidden: bool,
+    /// Not for saved commands, which have their own.
+    project: Option<u64>,
 }
 
 impl Tab {
@@ -105,6 +107,7 @@ impl Tab {
             saved: self.saved.as_ref().map(|s| s.id),
             stops: self.stops,
             hidden: self.hidden,
+            project: self.saved.as_ref().map_or(self.project, |s| s.project),
         }
     }
 
@@ -269,7 +272,8 @@ impl Daemon {
             tabs: self.tabs.iter_mut().map(Tab::info).collect(),
             selected: self.selected,
             commands: self.saved.commands.clone(),
-            folders: self.saved.folders.clone(),
+            projects: self.saved.projects.clone(),
+            folders: Vec::new(),
             close_unused_secs: self.saved.close_unused_secs,
             kept,
             failures,
@@ -391,8 +395,9 @@ impl Daemon {
                 }
             }
             Request::Theme { dark } => self.dark = dark,
-            Request::Open { folder } => {
-                self.open(folder.filter(|d| d.is_dir()).unwrap_or_else(home), None)
+            Request::Open { folder, project } => {
+                let folder = folder.filter(|d| d.is_dir()).unwrap_or_else(home);
+                self.open(folder, None, self.known(project))
             }
             Request::Launch { command } => self.launch(command),
             Request::Close { id } => {
@@ -425,17 +430,39 @@ impl Daemon {
                 }
                 self.set_kept(command, false);
             }
-            Request::MoveTab { id, before } => move_before(&mut self.tabs, id, before, |t| t.id),
-            Request::MoveCommand { command, before } => {
-                let result = self.saved.move_command(command, before);
+            Request::MoveTab { id, before, project } => {
+                let project = self.known(project);
+                if let Some(tab) = self.tab(id) {
+                    tab.project = project;
+                }
+                move_before(&mut self.tabs, id, before, |t| t.id);
+            }
+            Request::MoveCommand { command, before, project } => {
+                let result = self.saved.move_command(command, before, self.known(project));
+                self.report(result);
+                self.refresh_saved();
+            }
+            Request::PutProject { project, tab } => {
+                let (id, result) = self.saved.put_project(project);
+                self.report(result);
+                if let Some(tab) = tab.and_then(|t| self.tab(t)) {
+                    tab.project = Some(id);
+                }
+            }
+            Request::RemoveProject { project } => {
+                let result = self.saved.remove_project(project);
+                self.report(result);
+                for tab in self.tabs.iter_mut().filter(|t| t.project == Some(project)) {
+                    tab.project = None;
+                }
+                self.refresh_saved();
+            }
+            Request::MoveProject { project, before } => {
+                let result = self.saved.move_project(project, before);
                 self.report(result);
             }
             Request::CloseUnused { secs } => {
                 let result = self.saved.set_close_unused(secs);
-                self.report(result);
-            }
-            Request::ToggleFolder { folder } => {
-                let result = self.saved.toggle_folder(&folder);
                 self.report(result);
             }
             Request::Shutdown => {
@@ -543,7 +570,12 @@ impl Daemon {
         Ok((session, number))
     }
 
-    fn open(&mut self, folder: PathBuf, saved: Option<Command>) {
+    /// It may have been removed meanwhile.
+    fn known(&self, project: Option<u64>) -> Option<u64> {
+        project.filter(|p| self.saved.has_project(*p))
+    }
+
+    fn open(&mut self, folder: PathBuf, saved: Option<Command>, project: Option<u64>) {
         let id = self.number();
         // Most likely the window will show it as large as the others.
         let size = self.selected.and_then(|s| self.tab(s)).map(|t| t.size);
@@ -573,6 +605,7 @@ impl Daemon {
             used: false,
             folder: Some(folder),
             hidden: false,
+            project,
         });
         self.select = Some(id);
     }
@@ -694,7 +727,7 @@ impl Daemon {
         if command.keep_alive {
             self.kept.insert(id);
         }
-        self.open(folder, Some(command));
+        self.open(folder, Some(command), None);
     }
 
     fn launch_at_login(&mut self) {
@@ -752,9 +785,17 @@ impl Daemon {
         if open && before.is_some_and(|b| b != keep) {
             self.set_kept(id, keep);
         }
-        let new = self.saved.commands.iter().find(|c| c.id == id).cloned();
-        for tab in self.tabs.iter_mut().filter(|t| t.saved_id() == Some(id)) {
-            tab.saved = new.clone().or(tab.saved.take());
+        self.refresh_saved();
+    }
+
+    /// Terminals keep a copy of their command, even once it is deleted.
+    fn refresh_saved(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(saved) = &mut tab.saved else { continue };
+            match self.saved.commands.iter().find(|c| c.id == saved.id) {
+                Some(new) => saved.clone_from(new),
+                None => saved.project = saved.project.filter(|p| self.saved.has_project(*p)),
+            }
         }
     }
 

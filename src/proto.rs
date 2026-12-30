@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use alacritty_terminal::grid::Dimensions;
 use serde::{Deserialize, Serialize};
 
-use crate::saved::Command;
+use crate::saved::{Command, Project};
 
 /// Raise when old and new cannot work together. The daemon keeps running across
 /// updates, so they do meet: prefer adding optional fields.
 pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests: older daemons ignore the ones they do not know.
-pub const REVISION: u32 = 2;
+pub const REVISION: u32 = 3;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -51,6 +51,8 @@ pub struct TabInfo {
     pub stops: u32,
     /// Closed by the user while its kept-alive command goes on.
     pub hidden: bool,
+    #[serde(default)]
+    pub project: Option<u64>,
 }
 
 /// Everything the window shows besides the terminals' contents.
@@ -59,6 +61,10 @@ pub struct State {
     pub tabs: Vec<TabInfo>,
     pub selected: Option<u64>,
     pub commands: Vec<Command>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    /// Only from daemons before revision 3, which had these instead of projects.
+    #[serde(default)]
     pub folders: Vec<String>,
     /// Saved commands that start again when they stop.
     pub kept: Vec<u64>,
@@ -69,13 +75,24 @@ pub struct State {
     pub close_unused_secs: u32,
 }
 
+impl State {
+    /// Why the last run of a saved command failed, if it did.
+    pub fn failure(&self, command: u64) -> Option<&str> {
+        self.failures.iter().find(|f| f.0 == command).map(|f| f.1.as_str())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Send this terminal's contents from now on; it is also the one in front.
     Watch { id: u64 },
     Resize { id: u64, cols: u16, lines: u16, width: u16, height: u16 },
     Theme { dark: bool },
-    Open { folder: Option<PathBuf> },
+    Open {
+        folder: Option<PathBuf>,
+        #[serde(default)]
+        project: Option<u64>,
+    },
     Launch { command: u64 },
     Close { id: u64 },
     Hide { id: u64 },
@@ -85,12 +102,25 @@ pub enum Request {
     Keep { command: u64, on: bool },
     PutCommand { command: Command },
     RemoveCommand { command: u64 },
-    ToggleFolder { folder: String },
     /// Without `before`, to the end. Since revision 1.
-    MoveTab { id: u64, before: Option<u64> },
-    MoveCommand { command: u64, before: Option<u64> },
+    MoveTab {
+        id: u64,
+        before: Option<u64>,
+        #[serde(default)]
+        project: Option<u64>,
+    },
+    MoveCommand {
+        command: u64,
+        before: Option<u64>,
+        #[serde(default)]
+        project: Option<u64>,
+    },
     /// Zero is never. Since revision 2.
     CloseUnused { secs: u32 },
+    /// Add or change a project, moving a terminal into it. Since revision 3, as those below.
+    PutProject { project: Project, tab: Option<u64> },
+    RemoveProject { project: u64 },
+    MoveProject { project: u64, before: Option<u64> },
     /// End every terminal and the daemon. Must keep working across protocols.
     Shutdown,
 }

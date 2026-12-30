@@ -4,16 +4,29 @@
 All your terminals in one place. A native GNOME app: Rust, GTK4/libadwaita and
 Alacritty's engine (`alacritty_terminal`).
 
-![Covo with a few terminals in the sidebar and saved commands below](docs/screenshot.png)
+![Covo showing a project: its terminals, its saved commands below and a red dot for a failure in another project](docs/screenshot.png)
 
-- **+** opens a terminal. The sidebar lists them all with their state: green running,
+- **+** opens a terminal. The sidebar lists them with their state: green running,
   hollow idle, red failed.
 - **⟳** runs again the command that names the terminal, **■** stops it (press again to
   insist: SIGINT, SIGTERM, SIGKILL).
 - The window is only a view: closing it does not touch the terminals, which live in a
   background service. Reopen it to find everything there, further along. They stop with
   **Menu > Stop everything and quit**, at logout or at shutdown.
-- Drag terminals and commands to reorder them.
+- **Projects** group terminals and commands: the sidebar shows one at a time, chosen from the
+  selector at the top. **☆** makes one from the current terminal's folder; what is in no
+  project goes under **Other**. New terminals open in the
+  folder of the project in view.
+- In the selector each project has the number of its terminals and a dot for the worst state
+  inside, with the name of what failed. While something is wrong in another project the
+  selector itself has a dot: red until that command works or is closed.
+- Drag terminals, commands and projects to reorder them. To move a terminal or a command to
+  another project, right click it or drop it on the selector. Deleting a project keeps its
+  terminals and commands.
+- **Find** (`Ctrl+Shift+F`) looks for text in the current terminal, history included. Case
+  matters only if you type capitals.
+- `Ctrl+click` opens links: web and mail addresses only.
+- **Go to** (`Ctrl+K`) reaches any terminal, command or project with a few letters.
 - Terminals you never typed in close after 1 minute. Change it in **Menu > Close unused
   terminals**, or set any number of seconds as `close_unused_secs` in `saved.json`.
   Renamed terminals and saved commands are left alone.
@@ -23,21 +36,26 @@ Alacritty's engine (`alacritty_terminal`).
   it. **+** suggests the current terminal's command; the pencil edits or deletes.
 - **Keep alive**, in the command's dialog: if it stops, Covo starts it again after 1 second,
   then 2, 4… up to 30 if it keeps stopping. The pause button next to the command suspends
-  this without stopping it. Closing the terminal only takes it off the list: the command
+  this without stopping it. Closing its terminal only puts it out of sight: the command
   goes on and a click in Commands brings it back. **■** really stops it.
 - **Start at login**, in the command's dialog: it starts when you log in, without opening
   the window. If you stop it, it stays stopped until the next login. With keep alive it
   retries until the network is ready.
-- **☆** saves the current terminal's folder (again to remove it). Saved folders open from
-  the arrow next to **+**.
-- Commands, folders and settings are kept in `~/.config/covo/saved.json`.
+- Projects, commands and settings are kept in `~/.config/covo/saved.json`. Folders saved with
+  earlier versions become projects; the file as it was stays in `saved.json.before-projects`.
 - A notification tells you when a command fails while you are not looking.
 
 | Keys | Action |
 |---|---|
 | `Ctrl+Shift+T` / `Ctrl+W` | New / close |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Previous / next |
+| `Alt+1` … `Alt+9` | Go to a project, in the order of the selector |
+| `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` | Previous / next project |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
+| `Ctrl+Shift+F` | Find; then `Enter` / `Shift+Enter` for older / newer, `Esc` to close |
+| `Ctrl+K` | Go to a terminal, command or project |
+| `Ctrl+click` | Open a link |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Larger / smaller / normal text |
 | `Ctrl+Shift+Q` | Close the window (terminals go on) |
 
 `covo --new-tab` opens a new terminal and goes to the window, switching workspace if
@@ -55,8 +73,8 @@ missing they are downloaded into `.sysroot/`, without touching the system.
 
 ## How it works
 
-- `covod`, the daemon (user service `covo.service`): terminals, saved commands, keep
-  alive. It does not use GTK. It starts when the window first opens, or at login if some
+- `covod`, the daemon (user service `covo.service`): terminals, projects, saved
+  commands, keep alive. It does not use GTK. It starts when the window first opens, or at login if some
   command asks for it (Covo enables and disables the service by itself), and stops at logout.
 - `covo`, the window: draws and passes on the keys. It connects to a socket in
   `$XDG_RUNTIME_DIR/covo/` that only the user can access (`src/proto.rs`).
@@ -69,6 +87,8 @@ missing they are downloaded into `.sysroot/`, without touching the system.
 
 - Names, exit codes and running again work with bash (`data/hook.bash`, loaded after
   `~/.bashrc`). With other shells Covo only sees whether something is running.
+- `Ctrl+K` does not reach the shell, where it would delete to the end of the line. With
+  projects, neither does `Alt` with a digit, which would repeat the next key.
 - Commands with a leading space, hidden from the history, do not name the terminal.
 
 ## License

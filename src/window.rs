@@ -2,18 +2,22 @@
 //! It shows what the daemon says and passes on what the user asks.
 
 use std::cell::{Cell, Ref, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use covo_core::proto::{PROTOCOL, Reply, Request, State, Status, TabInfo};
-use covo_core::saved::{Command, expand, shorten};
+use covo_core::saved::{Command, Project, expand, shorten};
 use gtk::{gio, glib, pango};
 
 use crate::remote::{Link, News};
 use crate::summon::summon;
+use crate::switcher;
 use crate::view::TermView;
+
+mod sidebar;
 
 struct Tab {
     id: u64,
@@ -39,8 +43,12 @@ impl Tab {
 pub struct Covo {
     app: adw::Application,
     window: adw::ApplicationWindow,
+    selector: sidebar::Selector,
+    /// Terminals of the project in view, except those of saved commands.
     list: gtk::ListBox,
     commands: gtk::ListBox,
+    /// All that is in the lists, in order.
+    rows: RefCell<Vec<sidebar::Row>>,
     folders: gio::Menu,
     star: gtk::Button,
     toasts: adw::ToastOverlay,
@@ -48,7 +56,21 @@ pub struct Covo {
     title: adw::WindowTitle,
     restart: gtk::Button,
     stop: gtk::Button,
+    find_bar: gtk::SearchBar,
+    find_entry: gtk::SearchEntry,
+    /// The terminal it searches.
+    finding: Cell<Option<u64>>,
+    /// Steps from the system's font size.
+    zoom: Cell<i32>,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    /// The project in view. None is what is in no project.
+    project: Cell<Option<u64>>,
+    /// The terminal in front, always of the project in view.
+    front: Cell<Option<u64>>,
+    /// The last terminal in front in each project.
+    fronts: RefCell<HashMap<Option<u64>, u64>>,
+    /// The row being dragged.
+    dragged: Cell<Option<sidebar::Entry>>,
     /// As last told by the daemon.
     state: RefCell<State>,
     link: RefCell<Option<Link>>,
@@ -73,15 +95,15 @@ impl Covo {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
 
-        let list = gtk::ListBox::new();
-        list.add_css_class("navigation-sidebar");
-        list.set_selection_mode(gtk::SelectionMode::Browse);
+        let selector = sidebar::Selector::new();
+        let list = sidebar::new_list();
+        let commands = sidebar::new_list();
 
         let folders = gio::Menu::new();
         let add = adw::SplitButton::builder()
             .icon_name("list-add-symbolic")
             .tooltip_text("New terminal (Ctrl+Shift+T)")
-            .dropdown_tooltip("Open in a folder")
+            .dropdown_tooltip("More to add")
             .menu_model(&folders)
             .action_name("win.new")
             .build();
@@ -98,6 +120,8 @@ impl Covo {
             item.set_action_and_target_value(Some("app.close-unused"), Some(&secs.to_variant()));
             unused.append_item(&item);
         }
+        menu.append(Some("Find…"), Some("win.find"));
+        menu.append(Some("Go to…"), Some("win.go-to"));
         menu.append_submenu(Some("Close unused terminals"), &unused);
         menu.append(Some("Stop everything and quit"), Some("app.stop-all"));
         let menu = gtk::MenuButton::builder()
@@ -113,15 +137,13 @@ impl Covo {
         side_header.pack_end(&menu);
         let sidebar = adw::ToolbarView::new();
         sidebar.add_top_bar(&side_header);
+        sidebar.add_top_bar(&selector.button);
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .child(&list)
             .build();
 
-        let commands = gtk::ListBox::new();
-        commands.add_css_class("navigation-sidebar");
-        commands.set_selection_mode(gtk::SelectionMode::None);
         let hint = gtk::Label::builder()
             .label("Save commands here to start them with one click")
             .wrap(true)
@@ -191,6 +213,28 @@ impl Covo {
         stack.add_named(&empty, Some("empty"));
         let content = adw::ToolbarView::new();
         content.add_top_bar(&header);
+        let find_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Find in this terminal")
+            .search_delay(50)
+            .width_chars(28)
+            .build();
+        let find_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        find_box.append(&find_entry);
+        for (icon, tooltip, action) in [
+            ("go-up-symbolic", "Older (Enter)", "win.find-older"),
+            ("go-down-symbolic", "Newer (Shift+Enter)", "win.find-newer"),
+        ] {
+            let button = gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(tooltip)
+                .action_name(action)
+                .css_classes(["flat"])
+                .build();
+            find_box.append(&button);
+        }
+        let find_bar = gtk::SearchBar::builder().child(&find_box).show_close_button(true).build();
+        find_bar.connect_entry(&find_entry);
+        content.add_top_bar(&find_bar);
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&stack));
         content.set_content(Some(&toasts));
@@ -214,8 +258,10 @@ impl Covo {
         let covo = Rc::new(Self {
             app: app.clone(),
             window,
+            selector,
             list,
             commands,
+            rows: RefCell::default(),
             folders,
             star,
             toasts,
@@ -223,7 +269,15 @@ impl Covo {
             title,
             restart,
             stop,
+            find_bar,
+            find_entry,
+            finding: Cell::default(),
+            zoom: Cell::new(load_zoom()),
             tabs: RefCell::default(),
+            project: Cell::default(),
+            front: Cell::default(),
+            fronts: RefCell::default(),
+            dragged: Cell::default(),
             state: RefCell::default(),
             link: RefCell::default(),
             connected: Cell::new(Instant::now()),
@@ -250,7 +304,15 @@ impl Covo {
         };
         action("new", &["<Ctrl><Shift>t"], |c| c.open());
         action("add-command", &[], |c| c.edit_command(c.suggested_command()));
-        action("toggle-folder", &[], |c| c.toggle_folder());
+        action("add-project", &[], |c| c.edit_project(Project::default(), None));
+        action("edit-project", &[], |c| {
+            if let Some(project) = c.project_named(c.project.get()) {
+                c.edit_project(project, None);
+            }
+        });
+        action("previous-project", &["<Ctrl><Shift>Page_Up"], |c| c.step_project(-1));
+        action("next-project", &["<Ctrl><Shift>Page_Down"], |c| c.step_project(1));
+        action("toggle-folder", &[], |c| c.star());
         action("close", &["<Ctrl>w", "<Ctrl><Shift>w"], |c| {
             if let Some(tab) = c.selected() {
                 c.ask_close(&tab)
@@ -278,6 +340,15 @@ impl Covo {
                 tab.view.grab_focus();
             }
         });
+        action("find", &["<Ctrl><Shift>f"], |c| c.open_find());
+        action("find-older", &[], |c| c.find(Some(true)));
+        action("find-newer", &[], |c| c.find(Some(false)));
+        action("go-to", &["<Ctrl>k"], |c| c.go_to());
+        action("zoom-in", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"], |c| {
+            c.set_zoom(c.zoom.get() + 1)
+        });
+        action("zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"], |c| c.set_zoom(c.zoom.get() - 1));
+        action("zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"], |c| c.set_zoom(0));
         action("previous", &["<Ctrl>Page_Up"], |c| c.step(-1));
         action("next", &["<Ctrl>Page_Down"], |c| c.step(1));
 
@@ -291,11 +362,29 @@ impl Covo {
         self.window.add_action(&open_folder);
 
         let covo = Rc::downgrade(self);
-        self.commands.connect_row_activated(move |_, row| {
-            let Some(covo) = covo.upgrade() else { return };
-            let command = covo.state.borrow().commands.get(row.index() as usize).map(|c| c.id);
-            if let Some(command) = command {
-                covo.request(Request::Launch { command });
+        self.find_entry.connect_search_changed(move |_| {
+            if let Some(covo) = covo.upgrade() {
+                covo.find(None);
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let covo = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            use gtk::gdk::{Key, ModifierType};
+            if !matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter) {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(covo) = covo.upgrade() {
+                covo.find(Some(!mods.contains(ModifierType::SHIFT_MASK)));
+            }
+            glib::Propagation::Stop
+        });
+        self.find_entry.add_controller(keys);
+        let covo = Rc::downgrade(self);
+        self.find_bar.connect_search_mode_enabled_notify(move |bar| {
+            if let Some(covo) = covo.upgrade().filter(|_| !bar.is_search_mode()) {
+                covo.end_find();
             }
         });
 
@@ -337,8 +426,8 @@ impl Covo {
         let covo = self.clone();
         show.connect_activate(move |_, id| {
             let id = id.and_then(|id| id.get::<u64>());
-            if let Some(tab) = id.and_then(|id| covo.tab(id)) {
-                covo.list.select_row(Some(&tab.row));
+            if let Some(id) = id {
+                covo.show_tab(id);
             }
             covo.window.present();
         });
@@ -352,28 +441,7 @@ impl Covo {
             summon(&covo.window);
         });
 
-        // Sorting, unlike taking rows out and back in, keeps the selection.
-        let covo = Rc::downgrade(self);
-        self.list.set_sort_func(move |a, b| {
-            let Some(covo) = covo.upgrade() else { return gtk::Ordering::Equal };
-            let tabs = covo.tabs.borrow();
-            let place = |row: &gtk::ListBoxRow| tabs.iter().position(|t| t.row == *row);
-            place(a).cmp(&place(b)).into()
-        });
-        self.make_sortable(&self.list, |covo, from, before| {
-            let tabs = covo.tabs.borrow();
-            let id = |row: &gtk::ListBoxRow| tabs.iter().find(|t| t.row == *row).map(|t| t.id);
-            let before = before.and_then(id);
-            Some(Request::MoveTab { id: id(from)?, before })
-        });
-        self.make_sortable(&self.commands, |covo, from, before| {
-            let state = covo.state.borrow();
-            let id = |row: &gtk::ListBoxRow| state.commands.get(row.index() as usize).map(|c| c.id);
-            let before = before.and_then(id);
-            Some(Request::MoveCommand { command: id(from)?, before })
-        });
-        let covo = self.clone();
-        self.list.connect_row_selected(move |_, _| covo.show_selected());
+        self.setup_sidebar();
         let covo = self.clone();
         self.window.connect_is_active_notify(move |_| {
             if let Some(tab) = covo.selected().filter(|_| covo.window.is_active()) {
@@ -463,12 +531,7 @@ impl Covo {
                     self.open();
                 }
             }
-            News::Reply(Reply::Select { id }) => {
-                if let Some(tab) = self.tab(id) {
-                    self.list.select_row(Some(&tab.row));
-                    self.focus_terminal();
-                }
-            }
+            News::Reply(Reply::Select { id }) => self.show_tab(id),
             News::Reply(Reply::Notice { title, body, tab }) => self.notice(&title, &body, tab),
             News::Reply(Reply::Problem { text }) => self.toast(&text),
             News::Reply(_) | News::Lost => (),
@@ -523,10 +586,21 @@ impl Covo {
     fn apply(self: &Rc<Self>, state: State) {
         let old = self.state.replace(state.clone());
 
-        let gone: Vec<_> = {
-            let tabs = self.tabs.borrow();
-            tabs.iter().filter(|t| !state.tabs.iter().any(|i| i.id == t.id)).cloned().collect()
-        };
+        let exists = |id: Option<u64>| id.is_none() || state.projects.iter().any(|p| Some(p.id) == id);
+        let new = state.projects.iter().find(|p| !old.projects.iter().any(|o| o.id == p.id));
+        if !self.loaded.get() {
+            let front = state.tabs.iter().find(|t| Some(t.id) == state.selected);
+            let last = load_project().filter(|id| exists(*id));
+            self.project.set(last.unwrap_or(front.and_then(|t| t.project)));
+        } else if let Some(new) = new {
+            // Just made by the user.
+            self.set_project(Some(new.id));
+        } else if !exists(self.project.get()) {
+            self.project.set(None);
+        }
+        // Where to go if the terminal in front is about to leave the list.
+        let next = self.selected().and_then(|t| self.near(&t, &state));
+
         for info in &state.tabs {
             match self.tab(info.id) {
                 Some(tab) => {
@@ -535,53 +609,28 @@ impl Covo {
                 None => self.add(info),
             }
         }
+        let place = |t: &Rc<Tab>| state.tabs.iter().position(|i| i.id == t.id);
+        let mut gone = self.tabs.take();
+        let mut tabs: Vec<_> = gone.extract_if(.., |t| place(t).is_some()).collect();
+        tabs.sort_by_key(place);
+        self.tabs.replace(tabs.clone());
+        self.sync_rows();
         for tab in gone {
-            self.tabs.borrow_mut().retain(|t| t.id != tab.id);
             self.app.withdraw_notification(&tab.id.to_string());
-            let (index, selected) = (tab.row.index(), tab.row.is_selected());
-            self.list.remove(&tab.row);
             self.stack.remove(&tab.page);
             if let Some(link) = &*self.link.borrow() {
                 link.forget(tab.id);
             }
-            if selected {
-                self.select_near(index);
-            }
         }
-        let order = |tabs: &[Rc<Tab>]| tabs.iter().map(|t| t.id).collect::<Vec<_>>();
-        let before = order(&self.tabs.borrow());
-        let place = |t: &Rc<Tab>| state.tabs.iter().position(|i| i.id == t.id);
-        self.tabs.borrow_mut().sort_by_key(place);
-        if order(&self.tabs.borrow()) != before {
-            self.list.invalidate_sort();
-        }
-        let tabs = self.tabs.borrow().clone();
         for tab in &tabs {
-            let hidden = tab.info().hidden;
-            tab.row.set_visible(!hidden);
-            if hidden && tab.row.is_selected() {
-                self.select_near(tab.row.index());
-            }
             self.update(tab);
         }
-        if self.list.selected_row().is_none() {
-            let last = state.selected.and_then(|id| self.tab(id));
-            match last.filter(|t| t.row.is_visible()) {
-                Some(tab) => self.list.select_row(Some(&tab.row)),
-                None => self.select_near(0),
-            }
+        let front = self.selected().filter(|t| self.in_view(t));
+        if front.is_none() {
+            let next = next.or(state.selected.filter(|_| !self.loaded.get()));
+            self.bring(next);
         }
 
-        let runs = |s: &State| -> Vec<_> {
-            s.tabs.iter().filter(|t| t.saved.is_some()).map(|t| (t.saved, t.status)).collect()
-        };
-        if old.commands != state.commands
-            || old.kept != state.kept
-            || old.failures != state.failures
-            || runs(&old) != runs(&state)
-        {
-            self.fill_commands();
-        }
         let action = self.app.lookup_action("close-unused");
         if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
             action.set_enabled(self.revision.get() >= 2);
@@ -589,101 +638,125 @@ impl Covo {
         }
         if old.folders != state.folders || self.folders.n_items() == 0 {
             self.fill_folders();
+        }
+        if old.projects != state.projects {
             if let Some(tab) = self.selected() {
                 self.update_header(&tab);
             }
         }
     }
 
-    /// Let rows be dragged to another place in their list. `request` gets the row and the
-    /// one it must come before, if any.
-    fn make_sortable(
-        self: &Rc<Self>,
-        list: &gtk::ListBox,
-        request: fn(&Self, &gtk::ListBoxRow, Option<&gtk::ListBoxRow>) -> Option<Request>,
-    ) {
-        list.add_css_class("sortable");
-        // Both sit on the list, as its rows may be replaced meanwhile.
-        let dragged: Rc<Cell<Option<i32>>> = Rc::default();
-        let source = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
-        source.connect_prepare(glib::clone!(
-            #[strong]
-            dragged,
-            #[weak]
-            list,
-            #[upgrade_or]
-            None,
-            move |source, x, y| {
-                let row = list.row_at_y(y as i32)?;
-                let at = list.compute_point(&row, &gtk::graphene::Point::new(x as f32, y as f32))?;
-                let image = gtk::WidgetPaintable::new(Some(&row)).current_image();
-                source.set_icon(Some(&image), at.x() as i32, at.y() as i32);
-                dragged.set(Some(row.index()));
-                Some(gtk::gdk::ContentProvider::for_value(&row.index().to_value()))
-            }
-        ));
-        let covo = Rc::downgrade(self);
-        source.connect_drag_end(glib::clone!(
-            #[strong]
-            dragged,
-            #[weak]
-            list,
-            move |_, _, _| {
-                dragged.set(None);
-                mark_drop(&list, None);
-                if let Some(covo) = covo.upgrade() {
-                    covo.focus_terminal();
-                }
-            }
-        ));
-        list.add_controller(source);
+    // ---- Finding things --------------------------------------------------
 
-        let target = gtk::DropTarget::new(glib::Type::I32, gtk::gdk::DragAction::MOVE);
-        target.connect_accept(glib::clone!(
-            #[strong]
-            dragged,
-            move |_, _| dragged.get().is_some()
-        ));
-        target.connect_motion(glib::clone!(
-            #[weak]
-            list,
-            #[upgrade_or]
-            gtk::gdk::DragAction::empty(),
-            move |_, _, y| {
-                mark_drop(&list, Some(y));
-                gtk::gdk::DragAction::MOVE
+    fn open_find(&self) {
+        let Some(tab) = self.selected().filter(|_| self.window.visible_dialog().is_none()) else {
+            return;
+        };
+        self.finding.set(Some(tab.id));
+        self.find_bar.set_search_mode(true);
+        self.find_entry.grab_focus();
+        self.find_entry.select_region(0, -1);
+    }
+
+    /// Look for what is in the field, then go to an older or newer match if asked.
+    fn find(&self, older: Option<bool>) {
+        let Some(tab) = self.finding.get().and_then(|id| self.tab(id)) else { return };
+        let text = self.find_entry.text();
+        let found = match older {
+            Some(older) if tab.view.is_finding(&text) => tab.view.find_next(older),
+            None if tab.view.is_finding(&text) => return,
+            _ => tab.view.find(&text),
+        };
+        if found {
+            self.find_entry.remove_css_class("error");
+        } else {
+            self.find_entry.add_css_class("error");
+        }
+    }
+
+    fn end_find(&self) {
+        if let Some(tab) = self.finding.take().and_then(|id| self.tab(id)) {
+            tab.view.end_find();
+        }
+        self.find_entry.set_text("");
+        self.find_entry.remove_css_class("error");
+        self.focus_terminal();
+    }
+
+    fn set_zoom(&self, zoom: i32) {
+        let zoom = clamp_zoom(zoom);
+        if self.zoom.replace(zoom) == zoom {
+            return;
+        }
+        for tab in self.tabs.borrow().iter() {
+            tab.view.set_zoom(font_scale(zoom));
+        }
+        if let Err(error) = store("zoom", zoom) {
+            self.toast(&format!("Could not save the text size: {error}"));
+        }
+    }
+
+    fn go_to(self: &Rc<Self>) {
+        if !self.loaded.get() || self.window.visible_dialog().is_some() {
+            return;
+        }
+        let item = |icon, name: &str, detail: String, kind, run: Box<dyn Fn(&Rc<Self>)>| {
+            let covo = Rc::downgrade(self);
+            let run = Box::new(move || {
+                if let Some(covo) = covo.upgrade() {
+                    run(&covo);
+                }
+            });
+            switcher::Item { icon, name: name.to_owned(), detail, kind, run }
+        };
+        let mut items = Vec::new();
+        let state = self.state.borrow();
+        for tab in state.tabs.iter().filter(|t| !t.hidden) {
+            let id = tab.id;
+            let folder = tab.folder.as_deref().map(shorten).unwrap_or_default();
+            let folder = in_project(&state, tab.project, folder);
+            let icon = "utilities-terminal-symbolic";
+            items.push(item(icon, &tab.name, folder, "Terminal", Box::new(move |covo| {
+                covo.show_tab(id)
+            })));
+        }
+        for command in &state.commands {
+            let id = command.id;
+            // Its terminal is already there.
+            if state.tabs.iter().any(|t| t.saved == Some(id) && !t.hidden) {
+                continue;
             }
-        ));
-        target.connect_leave(glib::clone!(
-            #[weak]
-            list,
-            move |_| mark_drop(&list, None)
-        ));
+            let line = command.command.lines().next().unwrap_or_default();
+            let detail = if line == command.name() { String::new() } else { line.to_owned() };
+            let detail = in_project(&state, command.project, detail);
+            let icon = "media-playback-start-symbolic";
+            items.push(item(icon, command.name(), detail, "Command", Box::new(move |covo| {
+                covo.request(Request::Launch { command: id })
+            })));
+        }
+        for project in &state.projects {
+            let id = project.id;
+            let detail = shorten(&expand(&project.folder));
+            items.push(item("folder-symbolic", &project.name, detail, "Project", Box::new(move |covo| {
+                covo.show_project(Some(id))
+            })));
+        }
+        for folder in &state.folders {
+            let path = folder.clone();
+            let name = Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned());
+            let name = name.unwrap_or_else(|| folder.clone());
+            let detail = shorten(Path::new(folder));
+            items.push(item("folder-symbolic", &name, detail, "Folder", Box::new(move |covo| {
+                covo.open_folder(&path)
+            })));
+        }
+        drop(state);
         let covo = Rc::downgrade(self);
-        target.connect_drop(glib::clone!(
-            #[weak]
-            list,
-            #[upgrade_or]
-            false,
-            move |_, _, _, y| {
-                let row = dragged.get().and_then(|i| list.row_at_index(i));
-                let (Some(covo), Some(row)) = (covo.upgrade(), row) else { return false };
-                let before = row_after(&list, y);
-                if before.as_ref() == Some(&row) {
-                    return true;
-                }
-                if covo.revision.get() < 1 {
-                    covo.toast("To reorder, finish the update: Menu > Stop everything and quit");
-                    return false;
-                }
-                let request = request(&covo, &row, before.as_ref());
-                if let Some(request) = request {
-                    covo.request(request);
-                }
-                true
+        switcher::present(&self.window, items, move || {
+            if let Some(covo) = covo.upgrade() {
+                covo.focus_terminal();
             }
-        ));
-        list.add_controller(target);
+        });
     }
 
     // ---- Terminals -------------------------------------------------------
@@ -693,8 +766,7 @@ impl Covo {
     }
 
     fn selected(&self) -> Option<Rc<Tab>> {
-        let row = self.list.selected_row()?;
-        self.tabs.borrow().iter().find(|t| t.row == row).cloned()
+        self.front.get().and_then(|id| self.tab(id))
     }
 
     /// Once the click is over: the list takes the focus while handling it.
@@ -708,41 +780,95 @@ impl Covo {
         });
     }
 
-    fn step(&self, by: i32) {
-        let rows: Vec<_> = (0..)
-            .map_while(|i| self.list.row_at_index(i))
-            .filter(|r| r.is_visible())
-            .collect();
-        let selected = self.list.selected_row();
-        if let Some(at) = rows.iter().position(|r| Some(r) == selected.as_ref()) {
-            let next = (at as i32 + by).rem_euclid(rows.len() as i32);
-            self.list.select_row(Some(&rows[next as usize]));
+    fn step(self: &Rc<Self>, by: i32) {
+        let tabs = self.listed_tabs();
+        if let Some(at) = tabs.iter().position(|t| Some(t.id) == self.front.get()) {
+            let next = (at as i32 + by).rem_euclid(tabs.len() as i32);
+            self.show_tab(tabs[next as usize].id);
         }
     }
 
-    /// A new terminal in the folder of the one in front.
+    fn in_view(&self, tab: &Tab) -> bool {
+        let info = tab.info();
+        !info.hidden && info.project == self.project.get()
+    }
+
+    /// Go to a terminal, in whatever project.
+    fn show_tab(self: &Rc<Self>, id: u64) {
+        let Some(tab) = self.tab(id) else { return };
+        let project = tab.info().project;
+        if self.set_project(project) {
+            self.sync_rows();
+        }
+        self.bring(Some(id));
+        self.focus_terminal();
+    }
+
+    /// Go to a project, on the terminal that was last in front there.
+    fn show_project(self: &Rc<Self>, id: Option<u64>) {
+        if self.set_project(id) {
+            self.sync_rows();
+            self.bring(None);
+        }
+    }
+
+    /// Tells whether it changed.
+    fn set_project(&self, id: Option<u64>) -> bool {
+        if self.project.replace(id) == id {
+            return false;
+        }
+        if let Err(error) = store("project", id.unwrap_or(0)) {
+            self.toast(&format!("Could not save the project in view: {error}"));
+        }
+        true
+    }
+
+    /// Put in front a terminal of the project in view, better if this one.
+    fn bring(&self, wanted: Option<u64>) {
+        let last = self.fronts.borrow().get(&self.project.get()).copied();
+        let mut wanted = [wanted, last].into_iter().flatten().filter_map(|id| self.tab(id));
+        let tab = wanted.find(|t| self.in_view(t));
+        let tab = tab.or_else(|| self.listed_tabs().first().cloned()).map(|t| t.id);
+        self.front.set(tab);
+        if let Some(id) = tab {
+            self.fronts.borrow_mut().insert(self.project.get(), id);
+        }
+        self.show_selected();
+    }
+
+    /// A new terminal in the folder of the project in view. Outside projects, in the folder of
+    /// the terminal in front.
     fn open(self: &Rc<Self>) {
         if !self.loaded.get() {
             self.wants_new.set(true);
             return;
         }
-        let folder = self.selected().and_then(|t| t.info().folder.clone());
-        self.request(Request::Open { folder });
+        let project = self.project.get();
+        let folder = match self.project_named(project) {
+            Some(project) => {
+                let folder = expand(&project.folder);
+                if !folder.is_dir() {
+                    let folder = shorten(&folder);
+                    self.toast(&format!("{folder} does not exist: opening the home folder"));
+                }
+                Some(folder)
+            }
+            None => self.selected().and_then(|t| t.info().folder.clone()),
+        };
+        self.request(Request::Open { folder, project });
     }
 
     fn add(self: &Rc<Self>, info: &TabInfo) {
         let Some(remote) = self.link.borrow().as_ref().map(|l| l.terminal(info.id)) else { return };
         let view = TermView::new(remote);
+        view.set_zoom(font_scale(self.zoom.get()));
         let page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         page.append(&view);
         page.append(&gtk::Scrollbar::new(gtk::Orientation::Vertical, Some(view.adjustment())));
         self.stack.add_child(&page);
 
-        let dot = gtk::Box::builder()
-            .css_classes(["state"])
-            .valign(gtk::Align::Center)
-            .margin_start(4)
-            .build();
+        let dot = sidebar::dot();
+        dot.set_margin_start(4);
         let label = gtk::Label::builder()
             .xalign(0.)
             .ellipsize(pango::EllipsizeMode::End)
@@ -801,8 +927,7 @@ impl Covo {
         });
         text.add_controller(click);
 
-        self.tabs.borrow_mut().push(tab.clone());
-        self.list.append(&tab.row);
+        self.tabs.borrow_mut().push(tab);
     }
 
     fn ask_close(self: &Rc<Self>, tab: &Rc<Tab>) {
@@ -842,20 +967,23 @@ impl Covo {
         self.confirm("Stop everything?", &body, "Stop everything", stop);
     }
 
-    /// Select the first visible terminal from this place on, or else the last before it.
-    fn select_near(self: &Rc<Self>, index: i32) {
-        let rows: Vec<_> = (0..).map_while(|i| self.list.row_at_index(i)).collect();
-        let (before, after) = rows.split_at((index.max(0) as usize).min(rows.len()));
-        let next = after
-            .iter()
-            .find(|r| r.is_visible())
-            .or_else(|| before.iter().rev().find(|r| r.is_visible()));
-        self.list.select_row(next);
-        self.show_selected();
+    /// If this terminal is not in view any more in the new state, the closest that still is.
+    fn near(&self, tab: &Tab, state: &State) -> Option<u64> {
+        let project = self.project.get();
+        let here = |t: &&TabInfo| !t.hidden && t.project == project;
+        let stays = |id: u64| state.tabs.iter().filter(here).any(|t| t.id == id);
+        if stays(tab.id) {
+            return None;
+        }
+        let tabs = self.listed_tabs();
+        let at = tabs.iter().position(|t| t.id == tab.id)?;
+        let mut near: Vec<_> = tabs[at..].iter().chain(tabs[..at].iter().rev()).collect();
+        near.retain(|t| stays(t.id));
+        near.first().map(|t| t.id)
     }
 
     fn none_visible(&self) -> bool {
-        !self.tabs.borrow().iter().any(|t| t.row.is_visible())
+        self.tabs.borrow().iter().all(|t| t.info().hidden)
     }
 
     fn confirm(&self, heading: &str, body: &str, verb: &str, run: impl Fn() + 'static) {
@@ -910,106 +1038,23 @@ impl Covo {
 
     // ---- Saved commands --------------------------------------------------
 
-    fn fill_commands(self: &Rc<Self>) {
-        // Not remove_all, which also drops the hint for the empty list.
-        while let Some(row) = self.commands.row_at_index(0) {
-            self.commands.remove(&row);
-        }
-        let state = self.state.borrow();
-        for command in &state.commands {
-            let status = state.tabs.iter().find(|t| t.saved == Some(command.id)).map(|t| t.status);
-            let waiting = status == Some(Status::Waiting);
-            let running = status.is_some() && !waiting;
-            let kept = state.kept.contains(&command.id);
-            let failure = state.failures.iter().find(|f| f.0 == command.id).map(|f| f.1.clone());
-            let icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
-            icon.set_margin_start(2);
-            icon.add_css_class(match (running, &failure) {
-                _ if waiting => "warning",
-                (true, _) => "success",
-                (_, Some(_)) => "error",
-                _ => "dim-label",
-            });
-            let label = gtk::Label::builder()
-                .label(command.name())
-                .xalign(0.)
-                .hexpand(true)
-                .ellipsize(pango::EllipsizeMode::End)
-                .build();
-            let edit = gtk::Button::builder()
-                .icon_name("document-edit-symbolic")
-                .tooltip_text("Edit or delete")
-                .valign(gtk::Align::Center)
-                .css_classes(["flat", "circular", "close"])
-                .build();
-            let covo = Rc::downgrade(self);
-            let id = command.id;
-            edit.connect_clicked(move |_| {
-                let Some(covo) = covo.upgrade() else { return };
-                let command = covo.state.borrow().commands.iter().find(|c| c.id == id).cloned();
-                if let Some(command) = command {
-                    covo.edit_command(command);
-                }
-            });
-            let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            content.add_css_class("terminal-row");
-            content.append(&icon);
-            content.append(&label);
-            content.append(&edit);
-            if command.keep_alive && (kept || running) {
-                let (icon, tooltip) = if kept {
-                    ("media-playback-pause-symbolic", "Pause keep alive: if it stops, it stays stopped")
-                } else {
-                    ("media-playlist-repeat-symbolic", "Resume keep alive")
-                };
-                let keep = gtk::Button::builder()
-                    .icon_name(icon)
-                    .tooltip_text(tooltip)
-                    .valign(gtk::Align::Center)
-                    .css_classes(["flat", "circular", "keep"])
-                    .build();
-                let covo = Rc::downgrade(self);
-                keep.connect_clicked(move |_| {
-                    if let Some(covo) = covo.upgrade() {
-                        covo.request(Request::Keep { command: id, on: !kept });
-                    }
-                });
-                content.append(&keep);
-            }
-            let state = match (running, failure) {
-                (_, reason) if waiting => {
-                    format!("Stopped, restarting soon\n{}", reason.unwrap_or_default())
-                }
-                (true, _) if kept => "Running, keep alive on".to_owned(),
-                (true, _) if command.keep_alive => "Running, keep alive paused".to_owned(),
-                (true, _) => "Running: click to view it".to_owned(),
-                (_, Some(reason)) => format!("Failed:\n{reason}"),
-                _ => "Click to start it".to_owned(),
-            };
-            let row = gtk::ListBoxRow::builder()
-                .child(&content)
-                .tooltip_text(format!("{}\n{state}", command.command).trim_end())
-                .build();
-            self.commands.append(&row);
-        }
-    }
-
     /// What the add button starts from: the command in front, if not saved yet.
     fn suggested_command(&self) -> Command {
-        let Some(tab) = self.selected() else { return Command::default() };
+        let empty = Command { project: self.project.get(), ..Default::default() };
+        let Some(tab) = self.selected() else { return empty };
         let info = tab.info();
         let Some(command) = info.command.clone().filter(|_| info.can_restart) else {
-            return Command::default();
+            return empty;
         };
         if info.saved.is_some() || self.state.borrow().commands.iter().any(|c| c.command == command)
         {
-            return Command::default();
+            return empty;
         }
         Command {
             label: info.custom_name.clone().unwrap_or_default(),
             folder: info.folder.as_deref().map(shorten).unwrap_or_default(),
             command,
-            ..Default::default()
+            ..empty
         }
     }
 
@@ -1090,6 +1135,7 @@ impl Covo {
                         folder: folder.text().trim().to_owned(),
                         keep_alive: keep.is_active(),
                         at_login: at_login.is_active(),
+                        project: command.project,
                     },
                 }),
                 "delete" => covo.request(Request::RemoveCommand { command: command.id }),
@@ -1100,34 +1146,15 @@ impl Covo {
         dialog.set_focus(Some(&first));
     }
 
-    // ---- Saved folders ---------------------------------------------------
+    // ---- Folders ---------------------------------------------------
 
     fn open_folder(self: &Rc<Self>, folder: &str) {
         let path = PathBuf::from(folder);
         if path.is_dir() {
-            self.request(Request::Open { folder: Some(path) });
+            self.request(Request::Open { folder: Some(path), project: self.project.get() });
             return;
         }
-        let covo = self.clone();
-        let saved = folder.to_owned();
-        self.confirm(
-            "The folder no longer exists",
-            &format!("Remove {} from the saved ones?", shorten(&path)),
-            "Remove",
-            move || {
-                if covo.state.borrow().folders.contains(&saved) {
-                    covo.request(Request::ToggleFolder { folder: saved.clone() });
-                }
-            },
-        );
-    }
-
-    fn toggle_folder(&self) {
-        let Some(tab) = self.selected() else { return };
-        if let Some(folder) = tab.info().folder.as_ref().and_then(|d| d.to_str()) {
-            self.request(Request::ToggleFolder { folder: folder.to_owned() });
-        }
-        tab.view.grab_focus();
+        self.toast(&format!("{} does not exist", shorten(&path)));
     }
 
     fn fill_folders(&self) {
@@ -1138,31 +1165,32 @@ impl Covo {
             item.set_action_and_target_value(Some("win.open-folder"), Some(&folder.to_variant()));
             menu.append_item(&item);
         };
+        let new = gio::Menu::new();
+        new.append(Some("New command…"), Some("win.add-command"));
+        new.append(Some("New project…"), Some("win.add-project"));
+        self.folders.append_section(None, &new);
         let home = gio::Menu::new();
-        add(&home, "Home", &covo_core::saved::home().to_string_lossy());
+        add(&home, "Terminal in Home", &covo_core::saved::home().to_string_lossy());
         self.folders.append_section(None, &home);
         let list = gio::Menu::new();
         for folder in &self.state.borrow().folders {
             add(&list, &shorten(folder.as_ref()), folder);
         }
-        if list.n_items() == 0 {
-            // No such action, so it shows as disabled.
-            list.append(Some("Use the star to save a folder"), Some("win.none"));
+        if list.n_items() > 0 {
+            self.folders.append_section(Some("Saved folders"), &list);
         }
-        self.folders.append_section(Some("Saved folders"), &list);
     }
 
     fn update_star(&self, folder: Option<&Path>) {
-        let saved = folder
-            .and_then(|d| d.to_str())
-            .is_some_and(|d| self.state.borrow().folders.iter().any(|f| f == d));
-        self.star.set_icon_name(if saved { "starred-symbolic" } else { "non-starred-symbolic" });
+        let project = folder.and_then(|f| self.starred(f));
+        let icon = if project.is_some() { "starred-symbolic" } else { "non-starred-symbolic" };
+        self.star.set_icon_name(icon);
         self.star.set_sensitive(folder.is_some());
-        let folder = folder.map(shorten).unwrap_or_default();
-        self.star.set_tooltip_text(Some(&if saved {
-            format!("Remove {folder} from saved folders")
-        } else {
-            format!("Save folder {folder}")
+        self.star.set_tooltip_text(Some(&match project {
+            Some(project) => format!("Edit project {}", project.name),
+            None => {
+                format!("Make a project of {}", folder.map(shorten).unwrap_or_default())
+            }
         }));
     }
 
@@ -1177,21 +1205,15 @@ impl Covo {
         let info = tab.info();
         tab.label.set_text(&info.name);
         tab.folder.set_text(&info.folder.as_deref().map(shorten).unwrap_or_default());
-        let (class, state) = match info.status {
-            Status::Idle => (None, "Idle".to_owned()),
-            Status::Running => (Some("running"), "Running".to_owned()),
-            Status::Waiting => (Some("waiting"), "Stopped, restarting soon".to_owned()),
-            Status::Failed(status) => (Some("failed"), format!("Failed (code {status})")),
+        let state = match info.status {
+            Status::Idle => "Idle".to_owned(),
+            Status::Running => "Running".to_owned(),
+            Status::Waiting => "Stopped, restarting soon".to_owned(),
+            Status::Failed(status) => format!("Failed (code {status})"),
         };
-        for name in ["running", "waiting", "failed"] {
-            if class == Some(name) {
-                tab.dot.add_css_class(name);
-            } else {
-                tab.dot.remove_css_class(name);
-            }
-        }
+        sidebar::set_state(&tab.dot, Some(sidebar::Health::of(info.status)));
         tab.row.set_tooltip_text(Some(&format!("{}\n{state}", info.name)));
-        if tab.row.is_selected() {
+        if self.front.get() == Some(tab.id) {
             self.update_header(tab);
         }
     }
@@ -1216,6 +1238,10 @@ impl Covo {
     }
 
     fn show_selected(&self) {
+        self.mark_current();
+        if self.finding.get().is_some_and(|id| self.selected().is_none_or(|t| t.id != id)) {
+            self.find_bar.set_search_mode(false);
+        }
         match self.selected() {
             Some(tab) => {
                 self.stack.set_visible_child(&tab.page);
@@ -1228,37 +1254,58 @@ impl Covo {
                     self.focus_terminal();
                 }
             }
-            None if self.none_visible() => {
+            None => {
                 self.stack.set_visible_child_name("empty");
-                self.title.set_title("Covo");
+                let project = self.project_named(self.project.get());
+                self.title.set_title(&project.map_or_else(|| "Covo".to_owned(), |p| p.name));
                 self.title.set_subtitle("");
                 self.stop.set_sensitive(false);
                 self.restart.set_sensitive(false);
                 self.update_star(None);
             }
-            None => (),
         }
     }
 }
 
-/// The visible row that something dropped at this height goes before.
-fn row_after(list: &gtk::ListBox, y: f64) -> Option<gtk::ListBoxRow> {
-    (0..).map_while(|i| list.row_at_index(i)).filter(|r| r.is_visible()).find(|row| {
-        row.compute_bounds(list).is_some_and(|b| y < f64::from(b.y() + b.height() / 2.))
-    })
+/// For search results: where they are, then the rest.
+fn in_project(state: &State, project: Option<u64>, detail: String) -> String {
+    match state.projects.iter().find(|p| Some(p.id) == project) {
+        Some(project) if detail.is_empty() => project.name.clone(),
+        Some(project) => format!("{} · {detail}", project.name),
+        None => detail,
+    }
 }
 
-/// Draw a line where the dragged row would go.
-fn mark_drop(list: &gtk::ListBox, y: Option<f64>) {
-    let rows: Vec<_> =
-        (0..).map_while(|i| list.row_at_index(i)).filter(|r| r.is_visible()).collect();
-    for row in &rows {
-        row.remove_css_class("drop-before");
-        row.remove_css_class("drop-after");
+fn clamp_zoom(zoom: i32) -> i32 {
+    zoom.clamp(-6, 12)
+}
+
+fn font_scale(zoom: i32) -> f64 {
+    1.1f64.powi(zoom)
+}
+
+/// Apart from what the daemon keeps, as only the window cares.
+fn file(name: &str) -> PathBuf {
+    glib::user_data_dir().join("covo").join(name)
+}
+
+fn load<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::fs::read_to_string(file(name)).ok()?.trim().parse().ok()
+}
+
+fn store(name: &str, value: impl ToString) -> std::io::Result<()> {
+    let file = file(name);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
     }
-    let Some(y) = y else { return };
-    match row_after(list, y) {
-        Some(row) => row.add_css_class("drop-before"),
-        None => rows.iter().last().into_iter().for_each(|r| r.add_css_class("drop-after")),
-    }
+    std::fs::write(file, value.to_string())
+}
+
+fn load_zoom() -> i32 {
+    clamp_zoom(load("zoom").unwrap_or(0))
+}
+
+/// The project last in view; zero stands for no project.
+fn load_project() -> Option<Option<u64>> {
+    load::<u64>("project").map(|id| Some(id).filter(|id| *id != 0))
 }

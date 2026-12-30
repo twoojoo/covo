@@ -1,4 +1,4 @@
-//! Commands and folders the user keeps, stored in ~/.config/covo/saved.json.
+//! Commands and projects the user keeps, stored in ~/.config/covo/saved.json.
 
 use std::fs;
 use std::io::{self, Write};
@@ -24,6 +24,30 @@ pub struct Command {
     /// Start it when the user logs in.
     #[serde(default)]
     pub at_login: bool,
+    #[serde(default)]
+    pub project: Option<u64>,
+}
+
+/// A group of terminals and commands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    /// Zero until it is saved for the first time.
+    pub id: u64,
+    pub name: String,
+    /// Where its new terminals open. Empty means the home folder.
+    #[serde(default)]
+    pub folder: String,
+}
+
+impl Project {
+    pub fn from_folder(folder: &Path) -> Self {
+        let name = folder.file_name().unwrap_or(folder.as_os_str());
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            folder: shorten(folder),
+            ..Default::default()
+        }
+    }
 }
 
 impl Command {
@@ -41,7 +65,10 @@ pub struct Saved {
     #[serde(default)]
     pub commands: Vec<Command>,
     #[serde(default)]
-    pub folders: Vec<String>,
+    pub projects: Vec<Project>,
+    /// From before projects, which replace them.
+    #[serde(default, skip_serializing)]
+    folders: Vec<String>,
     /// How long terminals nobody typed in stay open. Zero is forever.
     #[serde(default = "default_close_unused")]
     pub close_unused_secs: u32,
@@ -59,6 +86,7 @@ impl Default for Saved {
     fn default() -> Self {
         Self {
             commands: Vec::new(),
+            projects: Vec::new(),
             folders: Vec::new(),
             close_unused_secs: default_close_unused(),
             path: PathBuf::new(),
@@ -92,7 +120,62 @@ impl Saved {
             saved.next_id += 1;
             command.id = saved.next_id;
         }
+        if !saved.folders.is_empty()
+            && let Err(error) = saved.folders_to_projects()
+        {
+            problem = Some(format!("{}: {error}", saved.path.display()));
+        }
+        let known: Vec<_> = saved.projects.iter().map(|p| p.id).collect();
+        for command in &mut saved.commands {
+            command.project = command.project.filter(|p| known.contains(p));
+        }
         (saved, problem)
+    }
+
+    /// The file as it was stays next to the new one.
+    fn folders_to_projects(&mut self) -> io::Result<()> {
+        for folder in std::mem::take(&mut self.folders) {
+            self.add_project(Project::from_folder(Path::new(&folder)));
+        }
+        fs::copy(&self.path, self.path.with_extension("json.before-projects"))?;
+        self.store()
+    }
+
+    fn add_project(&mut self, mut project: Project) -> u64 {
+        project.id = self.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        let id = project.id;
+        self.projects.push(project);
+        id
+    }
+
+    /// Add a project, or replace the one with the same id. Returns its id.
+    pub fn put_project(&mut self, project: Project) -> (u64, io::Result<()>) {
+        let id = match self.projects.iter_mut().find(|p| p.id == project.id) {
+            Some(old) => {
+                *old = project;
+                old.id
+            }
+            None => self.add_project(project),
+        };
+        (id, self.store())
+    }
+
+    /// Its commands stay, in no project.
+    pub fn remove_project(&mut self, id: u64) -> io::Result<()> {
+        self.projects.retain(|p| p.id != id);
+        for command in self.commands.iter_mut().filter(|c| c.project == Some(id)) {
+            command.project = None;
+        }
+        self.store()
+    }
+
+    pub fn move_project(&mut self, id: u64, before: Option<u64>) -> io::Result<()> {
+        move_before(&mut self.projects, id, before, |p| p.id);
+        self.store()
+    }
+
+    pub fn has_project(&self, id: u64) -> bool {
+        self.projects.iter().any(|p| p.id == id)
     }
 
     /// Add a command, or replace the one with the same id.
@@ -113,27 +196,19 @@ impl Saved {
         self.store()
     }
 
-    pub fn move_command(&mut self, id: u64, before: Option<u64>) -> io::Result<()> {
+    pub fn move_command(
+        &mut self,
+        id: u64,
+        before: Option<u64>,
+        project: Option<u64>,
+    ) -> io::Result<()> {
+        self.commands.iter_mut().filter(|c| c.id == id).for_each(|c| c.project = project);
         move_before(&mut self.commands, id, before, |c| c.id);
         self.store()
     }
 
     pub fn any_at_login(&self) -> bool {
         self.commands.iter().any(|c| c.at_login)
-    }
-
-    pub fn has_folder(&self, folder: &str) -> bool {
-        self.folders.iter().any(|f| f == folder)
-    }
-
-    pub fn toggle_folder(&mut self, folder: &str) -> io::Result<()> {
-        if self.has_folder(folder) {
-            self.folders.retain(|f| f != folder);
-        } else {
-            self.folders.push(folder.to_owned());
-            self.folders.sort();
-        }
-        self.store()
     }
 
     pub fn set_close_unused(&mut self, secs: u32) -> io::Result<()> {
@@ -214,20 +289,42 @@ mod tests {
         };
         saved.put(command("uno")).unwrap();
         saved.put(command("due")).unwrap();
-        saved.toggle_folder("/tmp").unwrap();
+        let (project, result) = saved.put_project(Project::from_folder(Path::new("/tmp")));
+        result.unwrap();
+        saved.move_command(saved.commands[0].id, None, Some(project)).unwrap();
 
         let (mut again, _) = Saved::load(path.clone());
         assert_eq!(again.commands, saved.commands);
-        assert!(again.has_folder("/tmp"));
+        assert_eq!(again.projects, saved.projects);
+        assert_eq!(again.commands[1].project, Some(project));
 
         let edited = Command { label: "tre".into(), ..again.commands[0].clone() };
         again.put(edited).unwrap();
+        again.remove_project(project).unwrap();
+        assert_eq!(again.commands[1].project, None);
         again.remove(again.commands[1].id).unwrap();
-        again.toggle_folder("/tmp").unwrap();
         let (last, _) = Saved::load(path.clone());
         assert_eq!(last.commands.len(), 1);
         assert_eq!(last.commands[0].name(), "tre");
-        assert!(last.folders.is_empty());
+        assert!(last.projects.is_empty());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn folders_become_projects() {
+        let path = file("folders");
+        let old = r#"{"commands": [{"id": 3, "command": "ls"}], "folders": ["/srv/api", "/"]}"#;
+        fs::write(&path, old).unwrap();
+        for _ in 0..2 {
+            let (saved, problem) = Saved::load(path.clone());
+            assert!(problem.is_none());
+            let projects: Vec<_> =
+                saved.projects.iter().map(|p| (p.id, p.name.as_str(), p.folder.as_str())).collect();
+            assert_eq!(projects, [(1, "api", "/srv/api"), (2, "/", "/")]);
+            assert_eq!(saved.commands[0].id, 3);
+            let backup = path.with_extension("json.before-projects");
+            assert_eq!(fs::read_to_string(backup).unwrap(), old);
+        }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -266,7 +363,7 @@ mod tests {
         fs::write(&path, "{ nope").unwrap();
         let (mut saved, problem) = Saved::load(path.clone());
         assert!(problem.is_some());
-        saved.toggle_folder("/tmp").unwrap();
+        saved.set_close_unused(0).unwrap();
         assert_eq!(fs::read_to_string(path.with_extension("json.broken")).unwrap(), "{ nope");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
