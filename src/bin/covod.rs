@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode};
 use std::{fs, io};
 
 use covo_core::saved::Saved;
+use covo_core::schedule::Runs;
 use covo_core::{daemon, proto, session};
 
 fn main() -> ExitCode {
@@ -32,7 +33,8 @@ fn start() -> io::Result<()> {
     // Left by one that did not end well: nobody else has the lock.
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
-    daemon::run(listener, Saved::default_path(), first_since_login(&dir));
+    let login = first_since_login(&dir);
+    daemon::run(listener, Saved::default_path(), Runs::default_path(), login);
     let _ = fs::remove_file(&path);
     Ok(())
 }

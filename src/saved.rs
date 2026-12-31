@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::schedule::Schedule;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Command {
     /// Tells commands apart. Zero until it is saved for the first time.
@@ -27,6 +29,9 @@ pub struct Command {
     /// Tell the user when it ends well. Failures are told anyway.
     #[serde(default)]
     pub notify: bool,
+    /// Not together with keep alive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
     #[serde(default)]
     pub project: Option<u64>,
 }
@@ -217,8 +222,9 @@ impl Saved {
         self.store()
     }
 
-    pub fn any_at_login(&self) -> bool {
-        self.commands.iter().any(|c| c.at_login)
+    /// Whether something must happen even if the user never opens the window.
+    pub fn needs_login(&self) -> bool {
+        self.commands.iter().any(|c| c.at_login || c.schedule.is_some())
     }
 
     pub fn set_close_unused(&mut self, secs: u32) -> io::Result<()> {

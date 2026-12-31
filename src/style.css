@@ -20,3 +20,7 @@ row.current:hover { background: alpha(currentColor, 0.13); }
 popover.projects .choice { padding: 6px 12px; font-weight: normal; }
 popover.projects .terminal-row { padding: 1px 0; }
 popover.projects list { padding: 4px 0; }
+.example { font-weight: normal; }
+row.cron text { font-family: monospace; }
+button.day { padding: 4px 0; min-width: 0; font-weight: normal; }
+button.day:checked { background: @accent_bg_color; color: @accent_fg_color; }

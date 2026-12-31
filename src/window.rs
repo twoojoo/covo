@@ -10,13 +10,16 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use covo_core::proto::{PROTOCOL, Reply, Request, State, Status, TabInfo};
 use covo_core::saved::{Command, Project, expand, shorten};
+use covo_core::schedule;
 use gtk::{gio, glib, pango};
 
 use crate::remote::{Link, News};
 use crate::summon::summon;
 use crate::switcher;
 use crate::view::TermView;
+use automatic::Automatic;
 
+mod automatic;
 mod sidebar;
 
 struct Tab {
@@ -426,8 +429,13 @@ impl Covo {
         let covo = self.clone();
         show.connect_activate(move |_, id| {
             let id = id.and_then(|id| id.get::<u64>());
-            if let Some(id) = id {
-                covo.show_tab(id);
+            if let Some(tab) = id.and_then(|id| covo.tab(id)) {
+                let info = tab.info().clone();
+                match info.saved {
+                    // Out of sight, or started by its schedule: ask for it as a click would.
+                    Some(command) if info.hidden => covo.request(Request::Launch { command }),
+                    _ => covo.show_tab(info.id),
+                }
             }
             covo.window.present();
         });
@@ -959,12 +967,17 @@ impl Covo {
             covo.request(Request::Shutdown);
             covo.app.quit();
         };
-        let body = match running {
-            0 => return stop(),
-            1 => "One command is running and will be stopped.".into(),
-            n => format!("{n} commands are running and will be stopped."),
+        let scheduled = !self.state.borrow().next.is_empty();
+        let mut body = match running {
+            0 if !scheduled => return stop(),
+            0 => String::new(),
+            1 => "One command is running and will be stopped. ".to_owned(),
+            n => format!("{n} commands are running and will be stopped. "),
         };
-        self.confirm("Stop everything?", &body, "Stop everything", stop);
+        if scheduled {
+            body.push_str("Scheduled commands will not start until you open Covo or log in again.");
+        }
+        self.confirm("Stop everything?", body.trim_end(), "Stop everything", stop);
     }
 
     /// If this terminal is not in view any more in the new state, the closest that still is.
@@ -1080,7 +1093,7 @@ impl Covo {
         group.add(&keep);
         let at_login = adw::SwitchRow::builder()
             .title("Start at login")
-            .subtitle("Starts when you log in, without opening Covo")
+            .subtitle("Even without opening Covo")
             .active(command.at_login)
             .build();
         group.add(&at_login);
@@ -1103,6 +1116,15 @@ impl Covo {
         check_notify(&keep);
         keep.connect_active_notify(check_notify);
         group.add(&notify);
+        let automatic = Rc::new(Automatic::new(command.schedule.clone(), self.revision.get()));
+        automatic.rows().for_each(|row| group.add(row));
+        // What is kept alive runs all the time.
+        automatic.set_available(!keep.is_active());
+        keep.connect_active_notify(glib::clone!(
+            #[strong]
+            automatic,
+            move |keep| automatic.set_available(!keep.is_active())
+        ));
 
         let heading = if new { "Save a command" } else { "Edit command" };
         let dialog = adw::AlertDialog::new(Some(heading), None);
@@ -1125,6 +1147,8 @@ impl Covo {
             line,
             #[weak]
             folder,
+            #[strong]
+            automatic,
             move || {
                 let exists = expand(&folder.text()).is_dir();
                 if exists {
@@ -1132,7 +1156,10 @@ impl Covo {
                 } else {
                     folder.add_css_class("error");
                 }
-                dialog.set_response_enabled("save", exists && !line.text().trim().is_empty());
+                dialog.set_response_enabled(
+                    "save",
+                    exists && !line.text().trim().is_empty() && automatic.is_valid(),
+                );
             }
         );
         check();
@@ -1141,6 +1168,7 @@ impl Covo {
             check,
             move |_| check()
         ));
+        automatic.connect_changed(check.clone());
         folder.connect_changed(move |_| check());
 
         let covo = self.clone();
@@ -1155,6 +1183,7 @@ impl Covo {
                         keep_alive: keep.is_active(),
                         at_login: at_login.is_active(),
                         notify: notify.is_active(),
+                        schedule: automatic.schedule(),
                         project: command.project,
                     },
                 }),

@@ -50,6 +50,7 @@ struct CommandLook {
     command: Command,
     status: Option<Status>,
     asking: Option<String>,
+    next: Option<i64>,
     kept: bool,
     failure: Option<String>,
 }
@@ -396,7 +397,7 @@ impl Covo {
     }
 
     fn command_row(self: &Rc<Self>, look: &CommandLook) -> gtk::ListBoxRow {
-        let CommandLook { command, status, asking, kept, failure } = look;
+        let CommandLook { command, status, asking, next, kept, failure } = look;
         let (id, kept) = (command.id, *kept);
         let waiting = *status == Some(Status::Waiting);
         let running = status.is_some() && !waiting;
@@ -419,6 +420,12 @@ impl Covo {
         content.add_css_class("terminal-row");
         content.append(&icon);
         content.append(&label);
+        let next = next.map(|at| schedule::moment(at, schedule::now()));
+        if let Some(next) = next.as_ref().filter(|_| !running) {
+            let time = gtk::Label::new(Some(next));
+            time.set_css_classes(&["caption", "dim-label", "numeric"]);
+            content.append(&time);
+        }
         content.append(&self.edit_button(id));
         if command.keep_alive && (kept || running) {
             let keep = self.keep_button(id);
@@ -438,10 +445,14 @@ impl Covo {
             (_, Some(reason)) => format!("Failed:\n{reason}"),
             _ => "Click to start it".to_owned(),
         };
+        let automatic = match (&command.schedule, next) {
+            (Some(schedule), Some(next)) => format!("\n{}, next: {next}", schedule.describe()),
+            _ => String::new(),
+        };
         let row = gtk::ListBoxRow::builder()
             .child(&content)
             .selectable(false)
-            .tooltip_text(format!("{}\n{state}", command.command).trim_end())
+            .tooltip_text(format!("{}\n{}{automatic}", command.command, state.trim_end()))
             .build();
         row
     }
@@ -895,6 +906,7 @@ fn wanted_rows(state: &State, current: Option<u64>) -> Vec<(Entry, Look)> {
             command: command.clone(),
             status: tab.map(|t| t.status),
             asking: tab.and_then(|t| t.asking.clone()),
+            next: state.next.iter().find(|n| n.0 == command.id).map(|n| n.1),
             kept: state.kept.contains(&command.id),
             failure: state.failure(command.id).map(str::to_owned),
         };

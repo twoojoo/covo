@@ -41,6 +41,11 @@ Alacritty's engine (`alacritty_terminal`).
 - **Start at login**, in the command's dialog: it starts when you log in, without opening
   the window. If you stop it, it stays stopped until the next login. With keep alive it
   retries until the network is ready.
+- **Run automatically**, in the command's dialog: at intervals, at a time on the days you
+  choose, or with a cron expression, which Covo puts into words along with the next three times. It runs out of sight and the command shows when it is next; click it while it runs
+  to watch. If the computer was off or asleep, what was missed runs once, half a minute after
+  it is back. If the previous run is still going, that turn is skipped. After **Stop
+  everything and quit** nothing starts until you open Covo or log in again.
 - **Notify when done**, in the command's dialog: a notification tells when it ends well and how
   long it took. Not for commands kept alive, nor when you stop them yourself.
 - **Waiting for you**: a blue dot and a notification tell when a running command stops to ask

@@ -15,8 +15,9 @@ use crate::saved::{Command, Project};
 /// updates, so they do meet: prefer adding optional fields.
 pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests or settings: older daemons ignore the ones they do not know.
-/// 4 added `Command::notify`, 5 `TabInfo::asking`.
-pub const REVISION: u32 = 5;
+/// 4 added `Command::notify`, 5 `TabInfo::asking`,
+/// 6 `Command::schedule`, 7 `Schedule::Cron`.
+pub const REVISION: u32 = 7;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -77,6 +78,9 @@ pub struct State {
     /// Seconds before closing a terminal nobody typed in; zero is never.
     #[serde(default)]
     pub close_unused_secs: u32,
+    /// When scheduled commands start next, in seconds since 1970.
+    #[serde(default)]
+    pub next: Vec<(u64, i64)>,
 }
 
 impl State {

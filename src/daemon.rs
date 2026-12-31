@@ -18,6 +18,7 @@ use crate::colors::Palette;
 use crate::proto::{self, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State, Status};
 use crate::proto::{TabInfo, take_id};
 use crate::saved::{Command, Saved, expand, home, move_before};
+use crate::schedule::{self, Runs};
 use crate::session::{Client, Note, Report, Session, paste};
 
 /// A command names its terminal only after running this long: `cd` and `ls` never do.
@@ -36,6 +37,10 @@ const KEY_BELL: Duration = Duration::from_secs(2);
 const CALL_DELAY: Duration = Duration::from_millis(500);
 /// How many times a quiet program is checked: it may start waiting a little after asking.
 const CHECKS: u8 = 2;
+/// After starting or waking up, in seconds: let the network come back first.
+const SETTLE: i64 = 30;
+/// Seconds missing between two checks when the computer was asleep.
+const ASLEEP: i64 = 60;
 /// Failures in a row before bothering the user about a kept-alive command.
 const NOTIFY_AFTER: u32 = 5;
 
@@ -196,6 +201,10 @@ struct Daemon {
     /// How many times in a row each kept-alive command stopped early.
     retries: HashMap<u64, u32>,
     failures: HashMap<u64, String>,
+    runs: Runs,
+    /// Time of the last check of scheduled commands, and when they may start again.
+    checked: i64,
+    settled: i64,
     client: Option<Arc<Client>>,
     /// What the window knows, to send only changes.
     sent: Option<State>,
@@ -211,7 +220,7 @@ struct Daemon {
 }
 
 /// Serve until asked to shut down. `login` is set for the first run since the user logged in.
-pub fn run(listener: UnixListener, saved: PathBuf, login: bool) {
+pub fn run(listener: UnixListener, saved: PathBuf, runs: PathBuf, login: bool) {
     let (tx, rx) = mpsc::channel();
     thread::spawn({
         let tx = tx.clone();
@@ -246,6 +255,9 @@ pub fn run(listener: UnixListener, saved: PathBuf, login: bool) {
         kept: HashSet::new(),
         retries: HashMap::new(),
         failures: HashMap::new(),
+        runs: Runs::load(runs),
+        checked: schedule::now(),
+        settled: schedule::now() + SETTLE,
         client: None,
         sent: None,
         select: None,
@@ -257,7 +269,7 @@ pub fn run(listener: UnixListener, saved: PathBuf, login: bool) {
         at_login,
     };
     // The file may have been edited by hand.
-    if daemon.saved.any_at_login() {
+    if daemon.saved.needs_login() {
         let _ = daemon.at_login.send(true);
     }
     if login {
@@ -331,6 +343,7 @@ impl Daemon {
             close_unused_secs: self.saved.close_unused_secs,
             kept,
             failures,
+            next: self.scheduled().filter_map(|(id, at)| Some((id, at?.max(self.settled)))).collect(),
         };
         if self.sent.as_ref() != Some(&state) {
             self.sent = Some(state.clone());
@@ -452,7 +465,7 @@ impl Daemon {
             Request::Theme { dark } => self.dark = dark,
             Request::Open { folder, project } => {
                 let folder = folder.filter(|d| d.is_dir()).unwrap_or_else(home);
-                self.open(folder, None, self.known(project))
+                self.open(folder, None, self.known(project), true)
             }
             Request::Launch { command } => self.launch(command),
             Request::Close { id } => {
@@ -474,11 +487,12 @@ impl Daemon {
             Request::Keep { command, on } => self.set_kept(command, on),
             Request::PutCommand { command } => self.put_command(command),
             Request::RemoveCommand { command } => {
-                let before = self.saved.any_at_login();
+                let before = self.saved.needs_login();
                 let result = self.saved.remove(command);
                 self.report(result);
                 self.update_at_login(before);
                 self.failures.remove(&command);
+                self.set_run(command, None);
                 // Its entry is gone, so a hidden terminal could not be reached.
                 for tab in self.tabs.iter_mut().filter(|t| t.saved_id() == Some(command)) {
                     tab.hidden = false;
@@ -568,6 +582,7 @@ impl Daemon {
                     self.check_asking(index);
                 }
                 self.close_unused();
+                self.start_scheduled();
                 self.after(POLL, Timer::Poll);
             }
         }
@@ -640,7 +655,7 @@ impl Daemon {
         project.filter(|p| self.saved.has_project(*p))
     }
 
-    fn open(&mut self, folder: PathBuf, saved: Option<Command>, project: Option<u64>) {
+    fn open(&mut self, folder: PathBuf, saved: Option<Command>, project: Option<u64>, show: bool) {
         let id = self.number();
         // Most likely the window will show it as large as the others.
         let size = self.selected.and_then(|s| self.tab(s)).map(|t| t.size);
@@ -669,11 +684,13 @@ impl Daemon {
             started: Instant::now(),
             used: false,
             folder: Some(folder),
-            hidden: false,
+            hidden: !show,
             project,
             asking: Asking::default(),
         });
-        self.select = Some(id);
+        if show {
+            self.select = Some(id);
+        }
     }
 
     fn close(&mut self, id: u64) {
@@ -815,12 +832,17 @@ impl Daemon {
             return;
         };
         let Some(folder) = self.folder_of(&command) else { return };
+        self.start(command, folder, true);
+    }
+
+    fn start(&mut self, command: Command, folder: PathBuf, show: bool) {
+        let id = command.id;
         self.failures.remove(&id);
         self.retries.remove(&id);
         if command.keep_alive {
             self.kept.insert(id);
         }
-        self.open(folder, Some(command), None);
+        self.open(folder, Some(command), None, show);
     }
 
     fn launch_at_login(&mut self) {
@@ -831,9 +853,63 @@ impl Daemon {
         }
     }
 
+    /// Commands with a schedule, and when each is due.
+    fn scheduled(&self) -> impl Iterator<Item = (u64, Option<i64>)> {
+        self.saved.commands.iter().filter(|c| !c.keep_alive).filter_map(|c| {
+            let schedule = c.schedule.as_ref()?;
+            Some((c.id, self.runs.get(c.id).and_then(|last| schedule.next(last))))
+        })
+    }
+
+    fn set_run(&mut self, command: u64, at: Option<i64>) {
+        if let Err(error) = self.runs.set(command, at) {
+            eprintln!("could not remember when commands ran: {error}");
+        }
+    }
+
+    /// Uses the time of the day, as timers stand still while the computer sleeps. What was
+    /// missed meanwhile runs once.
+    fn start_scheduled(&mut self) {
+        let now = schedule::now();
+        if now - self.checked > ASLEEP {
+            self.settled = now + SETTLE;
+        }
+        self.checked = now;
+        self.settled = self.settled.min(now + SETTLE);
+        for (id, next) in self.scheduled().collect::<Vec<_>>() {
+            match self.runs.get(id) {
+                Some(last) if last <= now => (),
+                // New, or the clock went back: do not wait for the old time to come again.
+                _ => {
+                    self.set_run(id, Some(now));
+                    continue;
+                }
+            }
+            if now < self.settled || next.is_none_or(|at| at > now) {
+                continue;
+            }
+            self.set_run(id, Some(now));
+            // Still busy with the previous time.
+            if self.tabs.iter().any(|t| t.saved_id() == Some(id)) {
+                continue;
+            }
+            let Some(command) = self.saved.commands.iter().find(|c| c.id == id).cloned() else {
+                continue;
+            };
+            let folder = expand(&command.folder);
+            if folder.is_dir() {
+                self.start(command, folder, false);
+            } else {
+                let reason = format!("Folder {} does not exist", command.folder);
+                self.notice(format!("“{}” failed", command.name()), reason.clone(), None);
+                self.failures.insert(id, reason);
+            }
+        }
+    }
+
     /// The service only needs to start at login while some command does.
     fn update_at_login(&self, before: bool) {
-        let now = self.saved.any_at_login();
+        let now = self.saved.needs_login();
         if now != before {
             let _ = self.at_login.send(now);
         }
@@ -867,12 +943,18 @@ impl Daemon {
 
     fn put_command(&mut self, command: Command) {
         let id = command.id;
-        let before = self.saved.commands.iter().find(|c| c.id == id).map(|c| c.keep_alive);
+        let old = self.saved.commands.iter().find(|c| c.id == id);
+        let before = old.map(|c| c.keep_alive);
+        let rescheduled = old.is_some_and(|c| c.schedule != command.schedule);
         let keep = command.keep_alive;
-        let at_login = self.saved.any_at_login();
+        let at_login = self.saved.needs_login();
         let result = self.saved.put(command);
         self.report(result);
         self.update_at_login(at_login);
+        if rescheduled {
+            // Counted from now, so that it does not start right away.
+            self.set_run(id, None);
+        }
         // Only a change of the switch matters: a paused command stays paused.
         let open = self.tabs.iter().any(|t| t.saved_id() == Some(id));
         if open && before.is_some_and(|b| b != keep) {
