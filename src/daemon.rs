@@ -23,7 +23,7 @@ use crate::diary::{self, Entry};
 use crate::proto::{TabInfo, take_id};
 use crate::saved::{Command, Saved, expand, home, move_before, shorten};
 use crate::schedule::{self, Runs};
-use crate::session::{Client, Note, Report, Session, paste};
+use crate::session::{self, Client, Hook, Note, Report, Session, paste};
 
 /// A command names its terminal only after running this long: `cd` and `ls` never do.
 const NAMING_DELAY: Duration = Duration::from_millis(1500);
@@ -33,6 +33,8 @@ const POLL: Duration = Duration::from_secs(1);
 const PROMPT_DELAY: Duration = Duration::from_millis(80);
 /// Without the hook, how long a shell takes to be ready.
 const SHELL_DELAY: Duration = Duration::from_millis(700);
+/// How long the hook may take to report the first prompt, before doing without it.
+const HOOK_LIMIT: Duration = Duration::from_secs(10);
 /// Longest pause before a kept-alive command starts again.
 const MAX_RETRY_SECS: u64 = 30;
 /// A run this long counts as working, so the next pause is short again.
@@ -173,7 +175,7 @@ impl Tab {
 
     fn info(&mut self) -> TabInfo {
         self.folder = self.session.cwd().or(self.folder.take());
-        let running_or_saved = self.session.hooked || self.saved.is_some();
+        let running_or_saved = self.session.hook != Hook::None || self.saved.is_some();
         TabInfo {
             id: self.id,
             name: self.name(),
@@ -679,7 +681,7 @@ impl Daemon {
         tab.text = Some((text, run));
         // From now, or it may count as unused before the shell is ready.
         tab.used = true;
-        if !tab.session.hooked {
+        if tab.session.hook == Hook::None {
             self.after(SHELL_DELAY, Timer::Type { tab: id });
         }
     }
@@ -761,11 +763,14 @@ impl Daemon {
         let dark = self.dark;
         let tab = &mut self.tabs[index];
         match note {
-            Note::Engine(Event::Title(title)) => match tab.session.parse_report(&title) {
-                Some(Report::Start(command)) => self.started(index, command),
-                Some(Report::End(status)) => self.ended(index, status),
-                None => (),
-            },
+            Note::Engine(Event::Title(title)) => {
+                let Some(report) = tab.session.parse_report(&title) else { return };
+                tab.session.hook = Hook::Working;
+                match report {
+                    Report::Start(command) => self.started(index, command),
+                    Report::End(status) => self.ended(index, status),
+                }
+            }
             // Answered here, as there may be no window to do it.
             Note::Engine(Event::PtyWrite(text)) => tab.session.write(text),
             Note::Engine(Event::ColorRequest(color, format)) => {
@@ -813,7 +818,7 @@ impl Daemon {
     ) -> io::Result<(Session, u64)> {
         let number = self.number();
         let tx = self.tx.clone();
-        let session = Session::spawn(tab, folder, command, size, move |note| {
+        let session = Session::spawn(&session::user_shell(), tab, folder, command, size, move |note| {
             let _ = tx.send(Message::Note(number, note));
         })?;
         Ok((session, number))
@@ -926,7 +931,7 @@ impl Daemon {
     fn started(&mut self, index: usize, command: Option<String>) {
         let tab = &self.tabs[index];
         // Without the hook there is no telling its output from the rest.
-        let recorded = command.clone().filter(|_| tab.session.hooked);
+        let recorded = command.clone().filter(|_| tab.session.hook == Hook::Working);
         // The command may be changing it right now.
         let folder = tab.folder.clone();
         let draft = recorded.map(|c| self.draft(c, folder));
@@ -974,8 +979,21 @@ impl Daemon {
     /// Shells without the hook: we only know whether something is running.
     fn poll(&mut self, index: usize) {
         let tab = &self.tabs[index];
-        if tab.session.hooked || tab.saved.is_some() {
+        if tab.saved.is_some() {
             return;
+        }
+        match tab.session.hook {
+            Hook::None => (),
+            // What runs meanwhile are the user's own files, not commands.
+            Hook::Expected(since) if since.elapsed() >= HOOK_LIMIT => {
+                let (id, text) = (tab.id, tab.text.is_some());
+                self.tabs[index].session.hook = Hook::None;
+                if text {
+                    self.after(Duration::ZERO, Timer::Type { tab: id });
+                }
+                return;
+            }
+            Hook::Expected(_) | Hook::Working => return,
         }
         match (tab.session.foreground(), tab.running()) {
             (Some(pgrp), false) => {

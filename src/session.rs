@@ -27,7 +27,9 @@ use crate::diary::Capture;
 use crate::dump::{Unfinished, dump};
 use crate::proto::{self, OUTPUT, Reply, SCREEN, Size};
 
-const HOOK: &str = include_str!("../data/hook.bash");
+const BASH_HOOK: &str = include_str!("../data/hook.bash");
+const ZSH_HOOK: &str = include_str!("../data/hook.zsh");
+const FISH_HOOK: &str = include_str!("../data/hook.fish");
 /// Output waiting for the window before terminals slow down.
 const QUEUE_LIMIT: usize = 4 << 20;
 /// How long a stuck window may hold a terminal back.
@@ -176,12 +178,22 @@ pub enum Report {
     End(i32),
 }
 
+/// Whether the shell reports commands by itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hook {
+    /// It never will: we only know whether something is running.
+    None,
+    /// Loaded at this time, but the shell is still starting. The user's files may even
+    /// have left it out.
+    Expected(Instant),
+    Working,
+}
+
 pub struct Session {
     /// Terminal id, as the window knows it.
     tab: u64,
     pub shell_pid: i32,
-    /// Whether the shell reports commands by itself.
-    pub hooked: bool,
+    pub hook: Hook,
     /// Runs one command: there is no prompt to protect from signals.
     one_shot: bool,
     screen: Arc<Mutex<Screen>>,
@@ -196,26 +208,22 @@ pub struct Session {
 impl Session {
     /// Start an interactive shell, or one that runs a single command and ends.
     pub fn spawn(
+        shell: &Path,
         tab: u64,
         folder: &Path,
         command: Option<&str>,
         size: Size,
         notify: impl Fn(Note) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-        let hooked =
-            command.is_none() && Path::new(&shell).file_name().is_some_and(|n| n == "bash");
         let token = random_token()?;
         let (master, slave) = open_pty(size)?;
 
-        let mut builder = Command::new(&shell);
+        let mut builder = Command::new(shell);
         if let Some(command) = command {
             // Interactive, so that aliases and PATH are the usual ones.
             builder.args(["-i", "-c", command]);
         }
-        if hooked {
-            builder.env("COVO_TOKEN", &token).arg("--rcfile").arg(write_hook()?);
-        }
+        let hooked = command.is_none() && add_hook(&mut builder, shell, &token)?;
         builder
             .current_dir(folder)
             .env("TERM", "xterm-256color")
@@ -305,7 +313,7 @@ impl Session {
         Ok(Self {
             tab,
             shell_pid,
-            hooked,
+            hook: if hooked { Hook::Expected(Instant::now()) } else { Hook::None },
             one_shot: command.is_some(),
             screen,
             master,
@@ -766,11 +774,47 @@ pub fn make_runtime_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn write_hook() -> io::Result<PathBuf> {
-    let path = make_runtime_dir()?.join("hook.bash");
-    let mut file =
-        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
-    file.write_all(HOOK.as_bytes())?;
+/// The user's shell.
+pub fn user_shell() -> PathBuf {
+    std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/bash".into()).into()
+}
+
+/// Make the shell load our hook. False if there is none for it.
+fn add_hook(builder: &mut Command, shell: &Path, token: &str) -> io::Result<bool> {
+    match shell.file_name().and_then(|n| n.to_str()) {
+        Some("bash") => {
+            builder.arg("--rcfile").arg(write_hook("hook.bash", BASH_HOOK)?);
+        }
+        Some("zsh") => {
+            // It has no option for this: it reads our file in place of the user's first one,
+            // and from there goes on with the user's.
+            let file = write_hook("zsh/.zshenv", ZSH_HOOK)?;
+            if let Some(folder) = std::env::var_os("ZDOTDIR") {
+                builder.env("COVO_ZDOTDIR", folder);
+            }
+            builder.env("ZDOTDIR", file.parent().expect("it is in a folder"));
+        }
+        Some("fish") => {
+            let file = write_hook("hook.fish", FISH_HOOK)?;
+            let file = file.to_string_lossy().replace('\\', "\\\\").replace('\'', "\\'");
+            builder.arg("--init-command").arg(format!("source '{file}'"));
+        }
+        _ => return Ok(false),
+    }
+    builder.env("COVO_TOKEN", token);
+    Ok(true)
+}
+
+/// Another shell may be reading it right now, so it is replaced in one go.
+fn write_hook(name: &str, text: &str) -> io::Result<PathBuf> {
+    let path = make_runtime_dir()?.join(name);
+    if let Some(dir) = path.parent() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let new = path.with_file_name(format!(".new-{}", random_token()?));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    file.write_all(text.as_bytes())?;
+    fs::rename(&new, &path)?;
     Ok(path)
 }
 
@@ -808,7 +852,7 @@ mod tests {
     fn run(command: &str) -> (i32, String) {
         let (tx, rx) = mpsc::channel();
         let size = Size { cols: 80, lines: 24 };
-        let session = Session::spawn(1, Path::new("/"), Some(command), size, move |note| {
+        let session = Session::spawn(Path::new("/bin/bash"), 1, Path::new("/"), Some(command), size, move |note| {
             if let Note::Exited(status) = note {
                 let _ = tx.send(status);
             }
@@ -830,5 +874,144 @@ mod tests {
         let start = Instant::now();
         assert_eq!(run("sleep 30 & echo via; exit 0").0, 0);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Those installed here. In the container of scripts/test-shells.sh all must be.
+    fn shells() -> Vec<PathBuf> {
+        let find = |name: &str| {
+            let places = ["/bin", "/usr/bin", "/usr/local/bin"];
+            places.iter().map(|p| Path::new(p).join(name)).find(|p| p.exists())
+        };
+        let all = std::env::var_os("COVO_ALL_SHELLS").is_some();
+        ["bash", "zsh", "fish"]
+            .iter()
+            .filter_map(|name| {
+                let found = find(name);
+                assert!(found.is_some() || !all, "{name} is missing");
+                found
+            })
+            .collect()
+    }
+
+    /// An interactive shell, answering its questions as the daemon does.
+    struct Typed {
+        session: Session,
+        notes: mpsc::Receiver<Note>,
+    }
+
+    impl Typed {
+        fn new(shell: &Path) -> Self {
+            let (tx, notes) = mpsc::channel();
+            let size = Size { cols: 80, lines: 24 };
+            let session = Session::spawn(shell, 1, Path::new("/"), None, size, move |note| {
+                let _ = tx.send(note);
+            })
+            .unwrap();
+            let shell = Self { session, notes };
+            assert!(matches!(shell.next(), Report::End(_)), "no first prompt");
+            shell
+        }
+
+        fn next(&self) -> Report {
+            loop {
+                match self.notes.recv_timeout(Duration::from_secs(20)) {
+                    Ok(Note::Engine(Event::PtyWrite(text))) => self.session.write(text),
+                    Ok(Note::Engine(Event::Title(title))) => {
+                        if let Some(report) = self.session.parse_report(&title) {
+                            return report;
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(_) => panic!("no report. Screen:\n{}", self.session.tail(24)),
+                }
+            }
+        }
+
+        /// Type a command as the daemon does, and give its text and exit code.
+        fn run(&self, command: &str) -> (Option<String>, i32) {
+            thread::sleep(Duration::from_millis(150));
+            let mode = *self.session.screen().term.mode();
+            self.enter(command, paste(command, mode))
+        }
+
+        fn enter(&self, command: &str, keys: Vec<u8>) -> (Option<String>, i32) {
+            let mut bytes = b"\x05\x15".to_vec();
+            bytes.extend(keys);
+            bytes.push(b'\r');
+            self.session.write(bytes);
+            let Report::Start(text) = self.next() else { panic!("no start of {command}") };
+            let Report::End(status) = self.next() else { panic!("no end of {command}") };
+            (text, status)
+        }
+    }
+
+    #[test]
+    fn shells_report_commands() {
+        for path in shells() {
+            let shell = Typed::new(&path);
+            let name = path.display();
+            let told = |command: &str, status| (Some(command.to_owned()), status);
+            assert_eq!(shell.run("true"), told("true", 0), "{name}");
+            assert_eq!(shell.run("sh -c 'exit 7'"), told("sh -c 'exit 7'", 7), "{name}");
+            // Again, as the hook must not take it for an old one.
+            assert_eq!(shell.run("sh -c 'exit 7'"), told("sh -c 'exit 7'", 7), "{name}");
+            let odd = "true 'città %s' \"x\"";
+            assert_eq!(shell.run(odd), told(odd, 0), "{name}");
+            // Hidden with a space: it ran, and that is all we know.
+            // Typed, as fish drops the space from what is pasted.
+            thread::sleep(Duration::from_millis(150));
+            let hidden = " sh -c 'exit 3'";
+            assert_eq!(shell.enter(hidden, hidden.into()), (None, 3), "{name}");
+            let two = "echo one\necho two";
+            // Bash runs them as two commands, with no prompt in between.
+            if !path.ends_with("bash") {
+                assert_eq!(shell.run(two), told(two, 0), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn shells_keep_the_token() {
+        for path in shells() {
+            let shell = Typed::new(&path);
+            // Grep finds nothing.
+            assert_eq!(shell.run("env | grep -e COVO_TOKEN -e COVO_ZDOTDIR -e __covo").1, 1, "{}", path.display());
+        }
+    }
+
+    /// The container has configuration files that leave a mark, and that try to change the
+    /// exit code before we see it.
+    #[test]
+    fn shells_read_the_users_files() {
+        let Ok(mark) = std::env::var("COVO_EXPECT_MARK") else { return };
+        for path in shells() {
+            let shell = Typed::new(&path);
+            let name = path.display();
+            assert_eq!(shell.run(&format!("test \"$MARK\" = {mark}")).1, 0, "{name}");
+            assert_eq!(shell.run("sh -c 'exit 7'").1, 7, "{name}");
+        }
+    }
+
+    #[test]
+    fn saved_commands_run_in_every_shell() {
+        for path in shells() {
+            let (tx, rx) = mpsc::channel();
+            let size = Size { cols: 80, lines: 24 };
+            let command = Some("echo ciao; sh -c 'exit 4'");
+            let session = Session::spawn(&path, 1, Path::new("/"), command, size, move |note| {
+                let _ = tx.send(note);
+            })
+            .unwrap();
+            assert_eq!(session.hook, Hook::None);
+            let status = loop {
+                match rx.recv_timeout(Duration::from_secs(20)).expect("no exit") {
+                    Note::Exited(status) => break status,
+                    Note::Engine(Event::PtyWrite(text)) => session.write(text),
+                    _ => (),
+                }
+            };
+            assert_eq!(status, 4, "{}", path.display());
+            assert!(session.tail(5).contains("ciao"), "{}", path.display());
+        }
     }
 }
