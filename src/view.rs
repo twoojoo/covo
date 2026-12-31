@@ -124,7 +124,7 @@ mod imp {
     impl WidgetImpl for TermView {
         fn measure(&self, orientation: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
             match orientation {
-                gtk::Orientation::Horizontal => (200, 720, -1, -1),
+                gtk::Orientation::Horizontal => (150, 720, -1, -1),
                 _ => (100, 440, -1, -1),
             }
         }

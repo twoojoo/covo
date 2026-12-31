@@ -234,6 +234,7 @@ impl Covo {
                 c.rename(&tab);
             }
         });
+        action("open-beside", |c, id| c.open_beside(id));
         action("close-tab", |c, id| {
             if let Some(tab) = c.tab(id) {
                 c.ask_close(&tab);
@@ -382,20 +383,25 @@ impl Covo {
         rows.iter().filter_map(|r| of(r.entry)).filter(|t| !t.info().hidden).cloned().collect()
     }
 
-    /// Make what is in front stand out.
+    /// Make what is in view stand out, what is in front more.
     pub(super) fn mark_current(&self) {
-        let front = self.selected();
-        let saved = front.as_ref().and_then(|t| t.info().saved);
+        let is = |tab: &Option<Rc<Tab>>, entry| match entry {
+            Entry::Project(_) => false,
+            Entry::Tab(id) => tab.as_ref().is_some_and(|t| t.id == id),
+            Entry::Command(id) => tab.as_ref().is_some_and(|t| t.info().saved == Some(id)),
+        };
+        let (front, other) = (self.selected(), self.other());
         for row in self.rows.borrow().iter() {
             let current = match row.entry {
                 Entry::Project(id) => id == self.project.get(),
-                Entry::Tab(id) => front.as_ref().is_some_and(|t| t.id == id),
-                Entry::Command(id) => saved == Some(id),
+                entry => is(&front, entry),
             };
-            if current {
-                row.row.add_css_class("current");
-            } else {
-                row.row.remove_css_class("current");
+            for (class, on) in [("current", current), ("beside", is(&other, row.entry))] {
+                if on {
+                    row.row.add_css_class(class);
+                } else {
+                    row.row.remove_css_class(class);
+                }
             }
         }
     }
@@ -669,11 +675,17 @@ impl Covo {
         };
         match entry {
             Entry::Tab(id) => {
+                add("Open beside", "win.open-beside", id);
                 add("Rename…", "win.rename-tab", id);
                 add("Close", "win.close-tab", id);
                 add_moving();
             }
             Entry::Command(id) => {
+                let tabs = self.tabs.borrow();
+                let running = tabs.iter().find(|t| t.info().saved == Some(id) && self.in_view(t));
+                if let Some(tab) = running {
+                    add("Open beside", "win.open-beside", tab.id);
+                }
                 add("Edit…", "win.edit-command", id);
                 add("History…", "win.command-history", id);
                 add_moving();

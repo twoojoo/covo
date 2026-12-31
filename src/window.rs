@@ -19,9 +19,11 @@ use crate::summon::summon;
 use crate::switcher;
 use crate::view::TermView;
 use automatic::Automatic;
+use panes::{Panes, Shown};
 
 mod automatic;
 mod history;
+mod panes;
 mod sidebar;
 
 struct Tab {
@@ -57,7 +59,7 @@ pub struct Covo {
     folders: gio::Menu,
     star: gtk::Button,
     toasts: adw::ToastOverlay,
-    stack: gtk::Stack,
+    panes: Panes,
     title: adw::WindowTitle,
     restart: gtk::Button,
     stop: gtk::Button,
@@ -70,10 +72,12 @@ pub struct Covo {
     tabs: RefCell<Vec<Rc<Tab>>>,
     /// The project in view. None is what is in no project.
     project: Cell<Option<u64>>,
-    /// The terminal in front, always of the project in view.
-    front: Cell<Option<u64>>,
-    /// The last terminal in front in each project.
-    fronts: RefCell<HashMap<Option<u64>, u64>>,
+    /// The terminals in view, always of the project in view.
+    shown: Cell<Shown>,
+    /// What was last in view in each project.
+    shown_before: RefCell<HashMap<Option<u64>, Shown>>,
+    /// A new terminal was asked for, to go next to the one in front: below, if true.
+    wants_beside: Cell<Option<bool>>,
     /// The row being dragged.
     dragged: Cell<Option<sidebar::Entry>>,
     /// As last told by the daemon.
@@ -130,6 +134,8 @@ impl Covo {
         }
         menu.append(Some("Find…"), Some("win.find"));
         menu.append(Some("Go to…"), Some("win.go-to"));
+        menu.append(Some("Split right"), Some("win.split-right"));
+        menu.append(Some("Split down"), Some("win.split-down"));
         let keep = gio::Menu::new();
         for (label, days) in [("7 days", 7), ("30 days", 30), ("90 days", 90), ("Off", 0)] {
             let item = gio::MenuItem::new(Some(label), None);
@@ -214,7 +220,6 @@ impl Covo {
         header.pack_end(&stop);
         header.pack_end(&restart);
 
-        let stack = gtk::Stack::new();
         let new = gtk::Button::builder()
             .label("New terminal")
             .halign(gtk::Align::Center)
@@ -226,7 +231,7 @@ impl Covo {
             .title("No terminals")
             .child(&new)
             .build();
-        stack.add_named(&empty, Some("empty"));
+        let panes = Panes::new(&empty);
         let content = adw::ToolbarView::new();
         content.add_top_bar(&header);
         let find_entry = gtk::SearchEntry::builder()
@@ -252,7 +257,7 @@ impl Covo {
         find_bar.connect_entry(&find_entry);
         content.add_top_bar(&find_bar);
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&stack));
+        toasts.set_child(Some(&panes.paned));
         content.set_content(Some(&toasts));
 
         let split = adw::NavigationSplitView::builder()
@@ -281,7 +286,7 @@ impl Covo {
             folders,
             star,
             toasts,
-            stack,
+            panes,
             title,
             restart,
             stop,
@@ -291,8 +296,9 @@ impl Covo {
             zoom: Cell::new(load_zoom()),
             tabs: RefCell::default(),
             project: Cell::default(),
-            front: Cell::default(),
-            fronts: RefCell::default(),
+            shown: Cell::default(),
+            shown_before: RefCell::default(),
+            wants_beside: Cell::default(),
             dragged: Cell::default(),
             state: RefCell::default(),
             link: RefCell::default(),
@@ -359,6 +365,9 @@ impl Covo {
                 tab.view.grab_focus();
             }
         });
+        action("split-right", &["<Ctrl><Shift>d"], |c| c.split(false));
+        action("split-down", &["<Ctrl><Shift>e"], |c| c.split(true));
+        action("other-pane", &["<Ctrl><Shift>o"], |c| c.focus_other());
         action("find", &["<Ctrl><Shift>f"], |c| c.open_find());
         action("find-older", &[], |c| c.find(Some(true)));
         action("find-newer", &[], |c| c.find(Some(false)));
@@ -490,7 +499,7 @@ impl Covo {
         self.setup_sidebar();
         let covo = self.clone();
         self.window.connect_is_active_notify(move |_| {
-            if let Some(tab) = covo.selected().filter(|_| covo.window.is_active()) {
+            for tab in covo.visible_tabs().iter().filter(|_| covo.window.is_active()) {
                 covo.app.withdraw_notification(&tab.id.to_string());
             }
             covo.tell_seen();
@@ -580,19 +589,22 @@ impl Covo {
                     }
                 }
             }
-            News::Reply(Reply::Select { id }) => self.show_tab(id),
+            News::Reply(Reply::Select { id }) => self.show_asked(id),
             News::Reply(Reply::Notice { title, body, tab }) => self.notice(&title, &body, tab),
-            News::Reply(Reply::Problem { text }) => self.toast(&text),
+            News::Reply(Reply::Problem { text }) => {
+                self.wants_beside.set(None);
+                self.toast(&text);
+            }
             News::Reply(_) | News::Lost => (),
         }
     }
 
-    /// What ended in the terminal in view is no news any more.
+    /// What ended in the terminals in view is no news any more.
     fn tell_seen(&self) {
         if !self.window.is_active() {
             return;
         }
-        if let Some(tab) = self.selected().filter(|t| t.info().outcome.is_some()) {
+        for tab in self.visible_tabs().iter().filter(|t| t.info().outcome.is_some()) {
             self.request(Request::Seen { id: tab.id });
         }
     }
@@ -624,7 +636,7 @@ impl Covo {
     }
 
     fn notice(&self, title: &str, body: &str, tab: Option<u64>) {
-        let looking = tab.is_some() && self.selected().map(|t| t.id) == tab;
+        let looking = tab.is_some_and(|id| self.shown.get().has(id));
         if looking && self.window.is_active() {
             return;
         }
@@ -641,6 +653,7 @@ impl Covo {
     /// Bring the window up to date.
     fn apply(self: &Rc<Self>, state: State) {
         let old = self.state.replace(state.clone());
+        let before = self.project.get();
 
         let exists = |id: Option<u64>| id.is_none() || state.projects.iter().any(|p| Some(p.id) == id);
         let new = state.projects.iter().find(|p| !old.projects.iter().any(|o| o.id == p.id));
@@ -676,7 +689,7 @@ impl Covo {
         self.sync_rows();
         for tab in gone {
             self.app.withdraw_notification(&tab.id.to_string());
-            self.stack.remove(&tab.page);
+            self.panes.remove(&tab.page);
             if let Some(link) = &*self.link.borrow() {
                 link.forget(tab.id);
             }
@@ -684,11 +697,15 @@ impl Covo {
         for tab in &tabs {
             self.update(tab);
         }
-        let front = self.selected().filter(|t| self.in_view(t));
-        if front.is_none() {
+        if self.selected().is_none_or(|t| !self.in_view(&t)) {
+            // The other one in view, if there is one, takes all the room.
+            let other = self.other().filter(|t| self.in_view(t)).map(|t| t.id);
             let next = next.or(state.selected.filter(|_| !self.loaded.get()));
-            self.bring(next);
+            self.bring(other.or(next));
+        } else if self.project.get() != before {
+            self.bring(None);
         }
+        self.check_shown();
         self.tell_seen();
 
         let action = self.app.lookup_action("close-unused");
@@ -840,7 +857,7 @@ impl Covo {
     }
 
     fn selected(&self) -> Option<Rc<Tab>> {
-        self.front.get().and_then(|id| self.tab(id))
+        self.shown.get().front.and_then(|id| self.tab(id))
     }
 
     /// Once the click is over: the list takes the focus while handling it.
@@ -856,7 +873,7 @@ impl Covo {
 
     fn step(self: &Rc<Self>, by: i32) {
         let tabs = self.listed_tabs();
-        if let Some(at) = tabs.iter().position(|t| Some(t.id) == self.front.get()) {
+        if let Some(at) = tabs.iter().position(|t| Some(t.id) == self.shown.get().front) {
             let next = (at as i32 + by).rem_euclid(tabs.len() as i32);
             self.show_tab(tabs[next as usize].id);
         }
@@ -878,7 +895,7 @@ impl Covo {
         self.focus_terminal();
     }
 
-    /// Go to a project, on the terminal that was last in front there.
+    /// Go to a project, on what was last in view there.
     fn show_project(self: &Rc<Self>, id: Option<u64>) {
         if self.set_project(id) {
             self.sync_rows();
@@ -891,23 +908,11 @@ impl Covo {
         if self.project.replace(id) == id {
             return false;
         }
+        self.shown.set(self.shown_before.borrow().get(&id).copied().unwrap_or_default());
         if let Err(error) = store("project", id.unwrap_or(0)) {
             self.toast(&format!("Could not save the project in view: {error}"));
         }
         true
-    }
-
-    /// Put in front a terminal of the project in view, better if this one.
-    fn bring(&self, wanted: Option<u64>) {
-        let last = self.fronts.borrow().get(&self.project.get()).copied();
-        let mut wanted = [wanted, last].into_iter().flatten().filter_map(|id| self.tab(id));
-        let tab = wanted.find(|t| self.in_view(t));
-        let tab = tab.or_else(|| self.listed_tabs().first().cloned()).map(|t| t.id);
-        self.front.set(tab);
-        if let Some(id) = tab {
-            self.fronts.borrow_mut().insert(self.project.get(), id);
-        }
-        self.show_selected();
     }
 
     /// A new terminal in the folder of the project in view. Outside projects, in the folder of
@@ -939,7 +944,7 @@ impl Covo {
         let page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         page.append(&view);
         page.append(&gtk::Scrollbar::new(gtk::Orientation::Vertical, Some(view.adjustment())));
-        self.stack.add_child(&page);
+        self.panes.add(&page);
 
         let dot = sidebar::dot();
         dot.set_margin_start(4);
@@ -1000,6 +1005,15 @@ impl Covo {
             }
         });
         text.add_controller(click);
+        let focus = gtk::EventControllerFocus::new();
+        let covo = Rc::downgrade(self);
+        let id = tab.id;
+        focus.connect_enter(move |_| {
+            if let Some(covo) = covo.upgrade() {
+                covo.focused(id);
+            }
+        });
+        tab.view.add_controller(focus);
 
         self.tabs.borrow_mut().push(tab);
     }
@@ -1344,7 +1358,7 @@ impl Covo {
         };
         sidebar::set_state(&tab.dot, Some(sidebar::Health::of(&info)));
         tab.row.set_tooltip_text(Some(&format!("{}\n{state}", info.name)));
-        if self.front.get() == Some(tab.id) {
+        if self.shown.get().front == Some(tab.id) {
             self.update_header(tab);
         }
     }
@@ -1373,9 +1387,14 @@ impl Covo {
         if self.finding.get().is_some_and(|id| self.selected().is_none_or(|t| t.id != id)) {
             self.find_bar.set_search_mode(false);
         }
+        self.arrange();
+        if let Some(other) = self.other() {
+            // Before the one in front, as the daemon remembers the last.
+            self.request(Request::Watch { id: other.id });
+            self.app.withdraw_notification(&other.id.to_string());
+        }
         match self.selected() {
             Some(tab) => {
-                self.stack.set_visible_child(&tab.page);
                 self.update_header(&tab);
                 self.request(Request::Watch { id: tab.id });
                 self.app.withdraw_notification(&tab.id.to_string());
@@ -1387,7 +1406,6 @@ impl Covo {
                 self.tell_seen();
             }
             None => {
-                self.stack.set_visible_child_name("empty");
                 let project = self.project_named(self.project.get());
                 self.title.set_title(&project.map_or_else(|| "Covo".to_owned(), |p| p.name));
                 self.title.set_subtitle("");
