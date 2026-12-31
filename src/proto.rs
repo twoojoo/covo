@@ -15,8 +15,8 @@ use crate::saved::{Command, Project};
 /// updates, so they do meet: prefer adding optional fields.
 pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests or settings: older daemons ignore the ones they do not know.
-/// 4 added `Command::notify`.
-pub const REVISION: u32 = 4;
+/// 4 added `Command::notify`, 5 `TabInfo::asking`.
+pub const REVISION: u32 = 5;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -54,6 +54,9 @@ pub struct TabInfo {
     pub hidden: bool,
     #[serde(default)]
     pub project: Option<u64>,
+    /// The running command waits for the user, with what it asks.
+    #[serde(default)]
+    pub asking: Option<String>,
 }
 
 /// Everything the window shows besides the terminals' contents.

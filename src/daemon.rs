@@ -30,6 +30,12 @@ const PROMPT_DELAY: Duration = Duration::from_millis(80);
 const MAX_RETRY_SECS: u64 = 30;
 /// A run this long counts as working, so the next pause is short again.
 const STEADY: Duration = Duration::from_secs(60);
+/// A bell this soon after a key is about the key: nothing to complete, end of the text…
+const KEY_BELL: Duration = Duration::from_secs(2);
+/// How long to wait before passing on a bell, in case the command was about to end.
+const CALL_DELAY: Duration = Duration::from_millis(500);
+/// How many times a quiet program is checked: it may start waiting a little after asking.
+const CHECKS: u8 = 2;
 /// Failures in a row before bothering the user about a kept-alive command.
 const NOTIFY_AFTER: u32 = 5;
 
@@ -78,6 +84,53 @@ struct Tab {
     hidden: bool,
     /// Not for saved commands, which have their own.
     project: Option<u64>,
+    asking: Asking,
+}
+
+/// Whether the running command waits for the user.
+#[derive(Default)]
+struct Asking {
+    /// It said so by itself, with a bell or a message. Holds until the user types.
+    called: Option<String>,
+    called_at: Option<Instant>,
+    /// Found by looking at it. Holds until it prints something else.
+    question: Option<String>,
+    /// What the user was told last, not to repeat it.
+    told: Option<String>,
+    /// Output seen at the last check, and checks since then.
+    received: u64,
+    checks: u8,
+    typed: Option<Instant>,
+}
+
+impl Asking {
+    fn now(&self) -> Option<&String> {
+        self.called.as_ref().or(self.question.as_ref())
+    }
+
+    fn typed(&mut self, bytes: &[u8]) {
+        // Not a key: the window gained or lost the focus.
+        if matches!(bytes, b"\x1b[I" | b"\x1b[O") {
+            return;
+        }
+        self.typed = Some(Instant::now());
+        self.called = None;
+        // Until Enter, the question is the same.
+        if bytes.contains(&b'\r') {
+            self.question = None;
+            self.told = None;
+        }
+    }
+
+    /// Something to tell the user, once per question. An answer half typed adds to it.
+    fn news(&mut self) -> Option<String> {
+        let now = self.now()?.clone();
+        if self.told.as_ref().is_some_and(|told| now.starts_with(told.as_str())) {
+            return None;
+        }
+        self.told = Some(now.clone());
+        Some(now)
+    }
 }
 
 impl Tab {
@@ -108,6 +161,7 @@ impl Tab {
             stops: self.stops,
             hidden: self.hidden,
             project: self.saved.as_ref().map_or(self.project, |s| s.project),
+            asking: self.asking.now().filter(|_| self.running()).cloned(),
         }
     }
 
@@ -301,6 +355,7 @@ impl Daemon {
             Message::Input(from, id, bytes) if current(from) => {
                 if let Some(tab) = self.tab(id) {
                     tab.used = true;
+                    tab.asking.typed(&bytes);
                     tab.session.write(bytes);
                 }
             }
@@ -510,6 +565,7 @@ impl Daemon {
             Timer::Poll => {
                 for index in 0..self.tabs.len() {
                     self.poll(index);
+                    self.check_asking(index);
                 }
                 self.close_unused();
                 self.after(POLL, Timer::Poll);
@@ -545,6 +601,15 @@ impl Daemon {
                 tab.session.write(format(size));
             }
             Note::Engine(_) => (),
+            // Told a little later: a command may also ring because it ended.
+            Note::Attention(text) => {
+                let key = tab.asking.typed.is_some_and(|at| at.elapsed() < KEY_BELL);
+                if tab.running() && (text.is_some() || !key) && tab.asking.called.is_none() {
+                    let text = text.unwrap_or_else(|| "It asks for your attention".into());
+                    tab.asking.called = Some(text);
+                    tab.asking.called_at = Some(Instant::now());
+                }
+            }
             Note::Exited(status) if tab.saved.is_some() => self.finished(index, status),
             Note::Exited(_) => {
                 let id = tab.id;
@@ -606,6 +671,7 @@ impl Daemon {
             folder: Some(folder),
             hidden: false,
             project,
+            asking: Asking::default(),
         });
         self.select = Some(id);
     }
@@ -640,6 +706,7 @@ impl Daemon {
         tab.stops = 0;
         tab.current = command;
         tab.status = Status::Running;
+        tab.asking = Asking::default();
         let timer = Timer::Name { tab: tab.id, serial: tab.serial };
         self.after(NAMING_DELAY, timer);
     }
@@ -681,6 +748,32 @@ impl Daemon {
             }
             (None, true) => self.ended(index, 0),
             _ => (),
+        }
+    }
+
+    /// Look at a running command that went quiet. While nothing happens this costs nothing.
+    fn check_asking(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
+        if !tab.running() {
+            return;
+        }
+        let received = tab.session.received();
+        let asking = &mut tab.asking;
+        if received != asking.received {
+            asking.received = received;
+            asking.checks = 0;
+            asking.question = None;
+        } else if asking.checks < CHECKS {
+            asking.checks += 1;
+            asking.question = tab.session.question();
+        }
+        if asking.called_at.is_some_and(|at| at.elapsed() < CALL_DELAY) {
+            return;
+        }
+        if let Some(text) = asking.news() {
+            let title = format!("“{}” is waiting for you", tab.name());
+            let id = tab.id;
+            self.notice(title, text, Some(id));
         }
     }
 
@@ -825,6 +918,7 @@ impl Daemon {
         tab.stops = 0;
         tab.restarting = false;
         tab.started = Instant::now();
+        tab.asking = Asking::default();
     }
 
     /// The command of a one-command terminal ended: so does the terminal.

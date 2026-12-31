@@ -22,6 +22,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
+use crate::asking::{self, Quiet};
 use crate::dump::{Unfinished, dump};
 use crate::proto::{self, OUTPUT, Reply, SCREEN, Size};
 
@@ -35,6 +36,8 @@ const DRAIN: Duration = Duration::from_millis(500);
 
 pub enum Note {
     Engine(Event),
+    /// The program wants the user, perhaps saying why.
+    Attention(Option<String>),
     Exited(i32),
 }
 
@@ -44,7 +47,9 @@ pub struct Proxy(Arc<dyn Fn(Note) + Send + Sync>);
 
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
-        if matches!(
+        if matches!(event, Event::Bell) {
+            (self.0)(Note::Attention(None));
+        } else if matches!(
             event,
             Event::Title(_)
                 | Event::PtyWrite(_)
@@ -154,6 +159,8 @@ pub struct Screen {
     watcher: Option<Arc<Client>>,
     /// The watcher missed some output.
     stale: bool,
+    /// Bytes of output so far.
+    received: u64,
 }
 
 /// What the shell hook tells us.
@@ -250,6 +257,7 @@ impl Session {
             unfinished: Unfinished::default(),
             watcher: None,
             stale: false,
+            received: 0,
         }));
         let master = Arc::new(master);
         let closed = Arc::new(AtomicBool::new(false));
@@ -269,7 +277,7 @@ impl Session {
         thread::spawn({
             let (master, screen, closed) = (master.clone(), screen.clone(), closed.clone());
             move || {
-                read_output(tab, &master, wake, &screen, &closed);
+                read_output(tab, &master, wake, &screen, &closed, &*notify);
                 drop(master);
                 if !closed.load(Ordering::Acquire) {
                     notify(Note::Exited(status.load(Ordering::Acquire)));
@@ -378,6 +386,48 @@ impl Session {
         (pgrp > 0 && (self.one_shot || pgrp != self.shell_pid)).then_some(pgrp)
     }
 
+    /// Changes whenever something is printed.
+    pub fn received(&self) -> u64 {
+        self.screen().received
+    }
+
+    /// What the running program asks, if it stopped to wait for an answer. Only makes sense
+    /// once it is quiet.
+    pub fn question(&self) -> Option<String> {
+        if self.ended.load(Ordering::Acquire) {
+            return None;
+        }
+        let master = self.master.as_raw_fd();
+        let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(master, &mut mode) } != 0 {
+            return None;
+        }
+        let (line, full_screen) = {
+            let term = &self.screen().term;
+            let cursor = term.grid().cursor.point;
+            let line = match cursor.column.0 {
+                0 => String::new(),
+                column => {
+                    let start = Point::new(cursor.line, Column(0));
+                    term.bounds_to_string(start, Point::new(cursor.line, Column(column - 1)))
+                }
+            };
+            (line, term.mode().contains(TermMode::ALT_SCREEN))
+        };
+        if full_screen || line.trim().is_empty() {
+            return None;
+        }
+        // Even the shell itself: it may be running "read".
+        let group = unsafe { libc::tcgetpgrp(master) };
+        asking::question(Quiet {
+            line: &line,
+            full_screen,
+            by_line: mode.c_lflag & libc::ICANON != 0,
+            echo: mode.c_lflag & libc::ECHO != 0,
+            reading: group > 0 && asking::is_reading(group),
+        })
+    }
+
     /// Signal the running command; the shell survives.
     pub fn signal(&self, signal: i32) {
         match self.foreground() {
@@ -451,6 +501,7 @@ fn read_output(
     mut wake: UnixStream,
     screen: &Mutex<Screen>,
     closed: &AtomicBool,
+    notify: &dyn Fn(Note),
 ) {
     let mut buffer = vec![0; 65536];
     let mut fds =
@@ -501,12 +552,12 @@ fn read_output(
             }
         }
         if length > 0 {
-            show_output(tab, screen, &buffer[..length]);
+            show_output(tab, screen, &buffer[..length], notify);
         }
     }
 }
 
-fn show_output(tab: u64, screen: &Mutex<Screen>, bytes: &[u8]) {
+fn show_output(tab: u64, screen: &Mutex<Screen>, bytes: &[u8], notify: &dyn Fn(Note)) {
     // Wait before taking the lock, which others need meanwhile.
     let watcher = {
         let mut screen = screen.lock().unwrap();
@@ -518,9 +569,15 @@ fn show_output(tab: u64, screen: &Mutex<Screen>, bytes: &[u8]) {
     let room = watcher.is_none_or(|w| w.wait_room());
 
     let mut screen = screen.lock().unwrap();
-    let Screen { term, parser, unfinished, watcher, stale } = &mut *screen;
+    let Screen { term, parser, unfinished, watcher, stale, received } = &mut *screen;
     parser.advance(term, bytes);
-    unfinished.feed(bytes);
+    *received += bytes.len() as u64;
+    // The engine does not know these.
+    unfinished.feed_with(bytes, |code| {
+        if let Some(message) = asking::message(code) {
+            notify(Note::Attention(Some(message)));
+        }
+    });
     if let Some(client) = watcher
         && !*stale
     {

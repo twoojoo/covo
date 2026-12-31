@@ -1227,11 +1227,14 @@ impl Covo {
         tab.folder.set_text(&info.folder.as_deref().map(shorten).unwrap_or_default());
         let state = match info.status {
             Status::Idle => "Idle".to_owned(),
-            Status::Running => "Running".to_owned(),
+            Status::Running => match &info.asking {
+                Some(question) => format!("Waiting for you\n{question}"),
+                None => "Running".to_owned(),
+            },
             Status::Waiting => "Stopped, restarting soon".to_owned(),
             Status::Failed(status) => format!("Failed (code {status})"),
         };
-        sidebar::set_state(&tab.dot, Some(sidebar::Health::of(info.status)));
+        sidebar::set_state(&tab.dot, Some(sidebar::Health::of(&info)));
         tab.row.set_tooltip_text(Some(&format!("{}\n{state}", info.name)));
         if self.front.get() == Some(tab.id) {
             self.update_header(tab);

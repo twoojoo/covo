@@ -7,7 +7,7 @@ Alacritty's engine (`alacritty_terminal`).
 ![Covo showing a project: its terminals, its saved commands below and a red dot for a failure in another project](docs/screenshot.png)
 
 - **+** opens a terminal. The sidebar lists them with their state: green running,
-  hollow idle, red failed.
+  blue waiting for you, hollow idle, red failed.
 - **⟳** runs again the command that names the terminal, **■** stops it (press again to
   insist: SIGINT, SIGTERM, SIGKILL).
 - The window is only a view: closing it does not touch the terminals, which live in a
@@ -43,6 +43,12 @@ Alacritty's engine (`alacritty_terminal`).
   retries until the network is ready.
 - **Notify when done**, in the command's dialog: a notification tells when it ends well and how
   long it took. Not for commands kept alive, nor when you stop them yourself.
+- **Waiting for you**: a blue dot and a notification tell when a running command stops to ask
+  something: a password, `[y/N]`, any question. Covo looks at how the program uses the
+  terminal, not at which program it is, so an unusual question over `ssh` may go unnoticed.
+  Full screen programs and agents must ask for attention themselves, with the terminal bell
+  or an OSC 9 / OSC 777 message. Claude Code does with `"preferredNotifChannel":
+  "terminal_bell"` in `~/.claude/settings.json`.
 - Projects, commands and settings are kept in `~/.config/covo/saved.json`. Folders saved with
   earlier versions become projects; the file as it was stays in `saved.json.before-projects`.
 - A notification tells you when a command fails, unless you are looking at its terminal. Saved
