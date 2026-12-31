@@ -1,10 +1,24 @@
-<p align="center"><img src="data/dev.covo.Covo.svg" width="128" alt=""></p>
-<h1 align="center">Covo</h1>
+<div align="center">
 
-All your terminals in one place. A native GNOME app: Rust, GTK4/libadwaita and
-Alacritty's engine (`alacritty_terminal`).
+<h1><img src="data/dev.covo.Covo.svg" width="48" align="absmiddle" alt=""> Covo</h1>
 
-![Covo showing a project: its terminals, its saved commands below and a red dot for a failure in another project](docs/screenshot.png)
+**All your terminals in one place.**<br>
+See what is running, what failed and what is waiting for you.<br>
+Close the window: everything goes on.
+
+![GNOME 48+](https://img.shields.io/badge/GNOME-48%2B-4a86cf?logo=gnome&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-GTK4_%2B_libadwaita-b7410e?logo=rust&logoColor=white)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-3da639)](LICENSE)
+
+[Features](#features) · [Installation](#installation) · [How it works](#how-it-works) · [Limits](#limits)
+
+<img src="docs/screenshot.png" width="900" alt="Covo showing a project: its terminals, one of them waiting for an answer, and its saved commands below, one with the time of its next run. A red dot tells of a failure in another project.">
+
+</div>
+
+A native GNOME app, light and without Electron, on Alacritty's engine (`alacritty_terminal`).
+
+## Features
 
 - **+** opens a terminal. The sidebar lists them with their state: green running,
   blue waiting for you, hollow idle, red failed.
