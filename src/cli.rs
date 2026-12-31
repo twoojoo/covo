@@ -890,6 +890,7 @@ mod tests {
             hidden: false,
             project: None,
             asking: None,
+            outcome: None,
         };
         let mut state = State { tabs: vec![tab("bash", Status::Idle)], ..Default::default() };
         assert_eq!(question(Some(&state)), None);

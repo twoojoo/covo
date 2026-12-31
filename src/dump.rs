@@ -373,6 +373,9 @@ fn color(color: Color, base: u8, out: &mut String) {
     };
 }
 
+pub const BELL: &[u8] = b"\x07";
+pub const RESET: &[u8] = b"\x1bc";
+
 /// Follows a stream of output to know which bytes at its end are an unfinished
 /// escape code or character: whoever joins now needs them too.
 #[derive(Default)]
@@ -404,7 +407,7 @@ impl Unfinished {
     }
 
     /// Also hand over each OSC or similar code as it ends, without its last byte, and how
-    /// much of the input was read by then.
+    /// much of the input was read by then. Bells and full resets are handed over as they are.
     pub fn feed_with(&mut self, input: &[u8], mut found: impl FnMut(&[u8], usize)) {
         for (at, &byte) in input.iter().enumerate() {
             let before = self.state;
@@ -412,6 +415,10 @@ impl Unfinished {
             if self.state == Scan::Text {
                 if matches!((before, byte), (Scan::String, 0x07) | (Scan::StringEscape, b'\\')) {
                     found(&self.bytes, at + 1);
+                } else if byte == 0x07 && before != Scan::String {
+                    found(BELL, at + 1);
+                } else if (before, byte) == (Scan::Escape, b'c') {
+                    found(RESET, at + 1);
                 }
                 self.bytes.clear();
             } else {

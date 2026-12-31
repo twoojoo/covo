@@ -23,6 +23,7 @@ use crate::diary::{self, Entry};
 use crate::proto::{TabInfo, take_id};
 use crate::saved::{Command, Saved, expand, home, move_before, shorten};
 use crate::schedule::{self, Runs};
+use crate::status::{Outcome, Records};
 use crate::session::{self, Client, Hook, Note, Report, Session, paste};
 
 /// A command names its terminal only after running this long: `cd` and `ls` never do.
@@ -43,6 +44,8 @@ const STEADY: Duration = Duration::from_secs(60);
 const KEY_BELL: Duration = Duration::from_secs(2);
 /// How long to wait before passing on a bell, in case the command was about to end.
 const CALL_DELAY: Duration = Duration::from_millis(500);
+/// Shortest time between two notifications about what a program says of itself.
+const STATUS_PAUSE: Duration = Duration::from_secs(5);
 /// How many times a quiet program is checked: it may start waiting a little after asking.
 const CHECKS: u8 = 2;
 /// After starting or waking up, in seconds: let the network come back first.
@@ -102,6 +105,7 @@ struct Tab {
     /// Not for saved commands, which have their own.
     project: Option<u64>,
     asking: Asking,
+    program: Program,
     /// The running command, for the diary.
     draft: Option<Draft>,
     /// To write at the first prompt, and whether to run it as well.
@@ -115,6 +119,36 @@ struct Draft {
     folder: Option<PathBuf>,
 }
 
+/// What the running command says of itself with OSC 7501.
+#[derive(Default)]
+struct Program {
+    records: Records,
+    /// It does, so there is no need to guess.
+    speaks: bool,
+    /// The user knows how it ended, or was told.
+    seen: bool,
+    told: bool,
+    changed: Option<Instant>,
+    notified: Option<Instant>,
+}
+
+impl Program {
+    /// Change what it said, noting whether the outcome is a new one.
+    fn change(&mut self, change: impl FnOnce(&mut Records)) {
+        let before = self.records.outcome();
+        change(&mut self.records);
+        self.changed = Some(Instant::now());
+        if self.records.outcome() != before {
+            self.seen = false;
+            self.told = false;
+        }
+    }
+
+    fn outcome(&self) -> Option<Outcome> {
+        self.records.outcome().filter(|_| !self.seen)
+    }
+}
+
 /// Whether the running command waits for the user.
 #[derive(Default)]
 struct Asking {
@@ -123,6 +157,8 @@ struct Asking {
     called_at: Option<Instant>,
     /// Found by looking at it. Holds until it prints something else.
     question: Option<String>,
+    /// It said so with OSC 7501. Holds until it says otherwise.
+    blocked: Option<String>,
     /// What the user was told last, not to repeat it.
     told: Option<String>,
     /// Output seen at the last check, and checks since then.
@@ -133,21 +169,25 @@ struct Asking {
 
 impl Asking {
     fn now(&self) -> Option<&String> {
-        self.called.as_ref().or(self.question.as_ref())
+        self.blocked.as_ref().or(self.called.as_ref()).or(self.question.as_ref())
     }
 
-    fn typed(&mut self, bytes: &[u8]) {
+    /// False if it was not the user.
+    fn typed(&mut self, bytes: &[u8]) -> bool {
         // Not a key: the window gained or lost the focus.
         if matches!(bytes, b"\x1b[I" | b"\x1b[O") {
-            return;
+            return false;
         }
         self.typed = Some(Instant::now());
         self.called = None;
         // Until Enter, the question is the same.
         if bytes.contains(&b'\r') {
             self.question = None;
-            self.told = None;
+            if self.blocked.is_none() {
+                self.told = None;
+            }
         }
+        true
     }
 
     /// Something to tell the user, once per question. An answer half typed adds to it.
@@ -190,6 +230,29 @@ impl Tab {
             hidden: self.hidden,
             project: self.saved.as_ref().map_or(self.project, |s| s.project),
             asking: self.asking.now().filter(|_| self.running()).cloned(),
+            outcome: self.program.outcome(),
+        }
+    }
+
+    fn update_blocked(&mut self) {
+        self.asking.blocked = self.program.records.blocked().map(str::to_owned);
+        if self.asking.blocked.is_none() {
+            // The next time is news, even with the same words.
+            self.asking.told = None;
+        }
+    }
+
+    /// For programs that do not tell.
+    fn look_for_question(&mut self) {
+        let received = self.session.received();
+        let asking = &mut self.asking;
+        if received != asking.received {
+            asking.received = received;
+            asking.checks = 0;
+            asking.question = None;
+        } else if asking.checks < CHECKS {
+            asking.checks += 1;
+            asking.question = self.session.question();
         }
     }
 
@@ -434,7 +497,9 @@ impl Daemon {
             Message::Input(from, id, bytes) if current(from) => {
                 if let Some(tab) = self.tab(id) {
                     tab.used = true;
-                    tab.asking.typed(&bytes);
+                    if tab.asking.typed(&bytes) {
+                        tab.program.seen = true;
+                    }
                     tab.session.write(bytes);
                 }
             }
@@ -613,6 +678,11 @@ impl Daemon {
                 self.report(result);
                 self.diary.keep(days);
             }
+            Request::Seen { id } => {
+                if let Some(tab) = self.tab(id) {
+                    tab.program.seen = true;
+                }
+            }
             Request::Shutdown => self.finish(),
         }
     }
@@ -763,8 +833,7 @@ impl Daemon {
         let dark = self.dark;
         let tab = &mut self.tabs[index];
         match note {
-            Note::Engine(Event::Title(title)) => {
-                let Some(report) = tab.session.parse_report(&title) else { return };
+            Note::Shell(report) => {
                 tab.session.hook = Hook::Working;
                 match report {
                     Report::Start(command) => self.started(index, command),
@@ -790,6 +859,22 @@ impl Daemon {
                 tab.session.write(format(size));
             }
             Note::Engine(_) => (),
+            Note::Status(report) => {
+                tab.program.speaks = true;
+                tab.program.change(|r| r.apply(report));
+                tab.asking.called = None;
+                tab.asking.question = None;
+                tab.update_blocked();
+            }
+            Note::Prompt => {
+                tab.program.change(Records::end);
+                tab.update_blocked();
+            }
+            Note::Reset => {
+                tab.program.change(Records::reset);
+                tab.update_blocked();
+            }
+            Note::Attention(_) if tab.program.speaks => (),
             // Told a little later: a command may also ring because it ended.
             Note::Attention(text) => {
                 let key = tab.asking.typed.is_some_and(|at| at.elapsed() < KEY_BELL);
@@ -862,6 +947,7 @@ impl Daemon {
             hidden: !show,
             project,
             asking: Asking::default(),
+            program: Program::default(),
             draft,
             text: None,
         });
@@ -943,6 +1029,7 @@ impl Daemon {
         tab.current = command;
         tab.status = Status::Running;
         tab.asking = Asking::default();
+        tab.program = Program::default();
         let timer = Timer::Name { tab: tab.id, serial: tab.serial };
         self.after(NAMING_DELAY, timer);
     }
@@ -951,6 +1038,8 @@ impl Daemon {
         let tab = &mut self.tabs[index];
         let id = tab.id;
         tab.folder = tab.session.cwd().or(tab.folder.take());
+        tab.program.change(Records::end);
+        tab.update_blocked();
         // The prompt also comes back after an empty line.
         if !tab.running() {
             if tab.text.is_some() {
@@ -965,6 +1054,10 @@ impl Daemon {
         let tab = &mut self.tabs[index];
         tab.status = if failed { Status::Failed(status) } else { Status::Idle };
         tab.stops = 0;
+        if failed {
+            // Its failure says enough.
+            tab.program.change(Records::reset);
+        }
         if failed && tab.current.is_some() {
             tab.command = tab.current.clone();
         }
@@ -1009,27 +1102,34 @@ impl Daemon {
     /// Look at a running command that went quiet. While nothing happens this costs nothing.
     fn check_asking(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
-        if !tab.running() {
+        if tab.running() && !tab.program.speaks {
+            tab.look_for_question();
+        }
+        let (asking, program) = (&mut tab.asking, &mut tab.program);
+        let recent = |at: Option<Instant>, limit| at.is_some_and(|at| at.elapsed() < limit);
+        if recent(asking.called_at, CALL_DELAY)
+            || recent(program.changed, CALL_DELAY)
+            || recent(program.notified, STATUS_PAUSE)
+        {
             return;
         }
-        let received = tab.session.received();
-        let asking = &mut tab.asking;
-        if received != asking.received {
-            asking.received = received;
-            asking.checks = 0;
-            asking.question = None;
-        } else if asking.checks < CHECKS {
-            asking.checks += 1;
-            asking.question = tab.session.question();
-        }
-        if asking.called_at.is_some_and(|at| at.elapsed() < CALL_DELAY) {
+        let news = if tab.status == Status::Running { asking.news() } else { None };
+        let (what, text) = if let Some(text) = news {
+            ("is waiting for you", text)
+        } else if let Some(outcome) = program.outcome().filter(|_| !program.told) {
+            program.told = true;
+            match outcome.failed {
+                true => ("had a problem", outcome.text.unwrap_or_else(|| "It stopped with an error".into())),
+                false => ("has finished", outcome.text.unwrap_or_else(|| "It is ready for you".into())),
+            }
+        } else {
             return;
+        };
+        if program.speaks {
+            program.notified = Some(Instant::now());
         }
-        if let Some(text) = asking.news() {
-            let title = format!("“{}” is waiting for you", tab.name());
-            let id = tab.id;
-            self.notice(title, text, Some(id));
-        }
+        let (title, id) = (format!("“{}” {what}", tab.name()), tab.id);
+        self.notice(title, text, Some(id));
     }
 
     /// The user wants it stopped, so keep alive must not bring it back.
@@ -1240,6 +1340,7 @@ impl Daemon {
         tab.restarting = false;
         tab.started = Instant::now();
         tab.asking = Asking::default();
+        tab.program = Program::default();
         tab.draft = Some(draft);
     }
 

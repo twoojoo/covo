@@ -11,6 +11,7 @@ use adw::prelude::*;
 use covo_core::proto::{PROTOCOL, Reply, Request, State, Status, TabInfo};
 use covo_core::saved::{Command, Project, expand, project_of, shorten};
 use covo_core::schedule;
+use covo_core::status::Outcome;
 use gtk::{gio, glib, pango};
 
 use crate::remote::{Link, News};
@@ -492,6 +493,7 @@ impl Covo {
             if let Some(tab) = covo.selected().filter(|_| covo.window.is_active()) {
                 covo.app.withdraw_notification(&tab.id.to_string());
             }
+            covo.tell_seen();
         });
         let covo = Rc::downgrade(self);
         adw::StyleManager::default().connect_dark_notify(move |style| {
@@ -582,6 +584,16 @@ impl Covo {
             News::Reply(Reply::Notice { title, body, tab }) => self.notice(&title, &body, tab),
             News::Reply(Reply::Problem { text }) => self.toast(&text),
             News::Reply(_) | News::Lost => (),
+        }
+    }
+
+    /// What ended in the terminal in view is no news any more.
+    fn tell_seen(&self) {
+        if !self.window.is_active() {
+            return;
+        }
+        if let Some(tab) = self.selected().filter(|t| t.info().outcome.is_some()) {
+            self.request(Request::Seen { id: tab.id });
         }
     }
 
@@ -677,6 +689,7 @@ impl Covo {
             let next = next.or(state.selected.filter(|_| !self.loaded.get()));
             self.bring(next);
         }
+        self.tell_seen();
 
         let action = self.app.lookup_action("close-unused");
         if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
@@ -1319,9 +1332,11 @@ impl Covo {
         tab.label.set_text(&info.name);
         tab.folder.set_text(&info.folder.as_deref().map(shorten).unwrap_or_default());
         let state = match info.status {
+            Status::Idle if info.outcome.is_some() => sidebar::describe(info.outcome.as_ref()),
             Status::Idle => "Idle".to_owned(),
             Status::Running => match &info.asking {
                 Some(question) => format!("Waiting for you\n{question}"),
+                None if info.outcome.is_some() => sidebar::describe(info.outcome.as_ref()),
                 None => "Running".to_owned(),
             },
             Status::Waiting => "Stopped, restarting soon".to_owned(),
@@ -1369,6 +1384,7 @@ impl Covo {
                     tab.view.grab_focus();
                     self.focus_terminal();
                 }
+                self.tell_seen();
             }
             None => {
                 self.stack.set_visible_child_name("empty");

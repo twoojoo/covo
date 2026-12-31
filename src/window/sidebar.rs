@@ -40,6 +40,8 @@ pub(super) enum Health {
     Idle,
     Running,
     Waiting,
+    /// Its program goes on, but finished what it was doing.
+    Done,
     /// It waits for the user.
     Asking,
     Failed,
@@ -50,6 +52,7 @@ struct CommandLook {
     command: Command,
     status: Option<Status>,
     asking: Option<String>,
+    outcome: Option<Outcome>,
     next: Option<i64>,
     kept: bool,
     failure: Option<String>,
@@ -398,7 +401,7 @@ impl Covo {
     }
 
     fn command_row(self: &Rc<Self>, look: &CommandLook) -> gtk::ListBoxRow {
-        let CommandLook { command, status, asking, next, kept, failure } = look;
+        let CommandLook { command, status, asking, outcome, next, kept, failure } = look;
         let (id, kept) = (command.id, *kept);
         let waiting = *status == Some(Status::Waiting);
         let running = status.is_some() && !waiting;
@@ -407,6 +410,7 @@ impl Covo {
         icon.add_css_class(match (running, failure) {
             _ if waiting => "warning",
             _ if asking.is_some() => "accent",
+            _ if outcome.as_ref().is_some_and(|o| o.failed) => "error",
             (true, _) => "success",
             (_, Some(_)) => "error",
             _ => "dim-label",
@@ -440,6 +444,7 @@ impl Covo {
             _ if asking.is_some() => {
                 format!("Waiting for you: click to answer\n{}", asking.as_deref().unwrap_or_default())
             }
+            _ if outcome.is_some() => describe(outcome.as_ref()),
             (true, _) if kept => "Running, keep alive on".to_owned(),
             (true, _) if command.keep_alive => "Running, keep alive paused".to_owned(),
             (true, _) => "Running: click to view it".to_owned(),
@@ -805,6 +810,8 @@ impl Health {
     pub(super) fn of(tab: &TabInfo) -> Self {
         match tab.status {
             _ if tab.asking.is_some() => Self::Asking,
+            _ if tab.outcome.as_ref().is_some_and(|o| o.failed) => Self::Failed,
+            _ if tab.outcome.is_some() => Self::Done,
             Status::Idle => Self::Idle,
             Status::Running => Self::Running,
             Status::Waiting => Self::Waiting,
@@ -817,6 +824,7 @@ impl Health {
             Self::Idle => "idle",
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Done => "done",
             Self::Asking => "asking",
             Self::Failed => "failed",
         }
@@ -827,15 +835,23 @@ impl Health {
             Self::Idle => "idle",
             Self::Running => "running",
             Self::Waiting => "restarting",
+            Self::Done => "finished",
             Self::Asking => "waiting for you",
             Self::Failed => "failed",
         }
     }
 }
 
+/// How the program of a terminal ended what it was doing.
+pub(super) fn describe(outcome: Option<&Outcome>) -> String {
+    let Some(outcome) = outcome else { return String::new() };
+    let what = if outcome.failed { "Stopped with an error" } else { "Finished" };
+    format!("{what}\n{}", outcome.text.as_deref().unwrap_or_default()).trim_end().to_owned()
+}
+
 /// The state in a row's dot.
 pub(super) fn set_state(dot: &gtk::Box, health: Option<Health>) {
-    for each in [Health::Running, Health::Waiting, Health::Asking, Health::Failed] {
+    for each in [Health::Running, Health::Waiting, Health::Done, Health::Asking, Health::Failed] {
         if health == Some(each) {
             dot.add_css_class(each.class());
         } else {
@@ -862,8 +878,11 @@ fn project_row(look: &ProjectLook) -> gtk::ListBoxRow {
     if let Some(problem) = &look.problem {
         let problem = label(problem);
         problem.add_css_class("caption");
-        let failed = look.worst == Some(Health::Failed);
-        problem.add_css_class(if failed { "error" } else { "warning" });
+        problem.add_css_class(match look.worst {
+            Some(Health::Failed) => "error",
+            Some(Health::Done) => "success",
+            _ => "warning",
+        });
         text.append(&problem);
     }
     content.append(&text);
@@ -908,6 +927,7 @@ fn wanted_rows(state: &State, current: Option<u64>) -> Vec<(Entry, Look)> {
             command: command.clone(),
             status: tab.map(|t| t.status),
             asking: tab.and_then(|t| t.asking.clone()),
+            outcome: tab.and_then(|t| t.outcome.clone()),
             next: state.next.iter().find(|n| n.0 == command.id).map(|n| n.1),
             kept: state.kept.contains(&command.id),
             failure: state.failure(command.id).map(str::to_owned),
@@ -947,7 +967,8 @@ fn project_look(state: &State, id: Option<u64>) -> ProjectLook {
 
     const LISTED: usize = 12;
     let mut lines = Vec::new();
-    for health in [Health::Failed, Health::Asking, Health::Waiting, Health::Running, Health::Idle] {
+    use Health::*;
+    for health in [Failed, Asking, Done, Waiting, Running, Idle] {
         let names: Vec<_> = all.iter().filter(|a| a.0 == health).map(|a| a.1).collect();
         if !names.is_empty() {
             lines.push(format!("{} {}:", names.len(), health.describe()));
@@ -980,6 +1001,7 @@ mod tests {
             hidden: false,
             project,
             asking: None,
+            outcome: None,
         }
     }
 
@@ -1038,6 +1060,12 @@ mod tests {
         // Running commands give the colour, but only sessions are counted.
         let s = look(&state, 2);
         assert_eq!((s.worst, s.open), (Some(Health::Running), 1));
+
+        // What finished stands out among what runs, but less than what waits.
+        let outcome = Some(Outcome { failed: false, text: None });
+        state.tabs.push(TabInfo { outcome, ..tab(24, "agent", Status::Running, Some(2)) });
+        let s = look(&state, 2);
+        assert_eq!((s.worst, s.problem.as_deref()), (Some(Health::Done), Some("agent finished")));
 
         state.tabs.push(tab(20, "lint", Status::Failed(1), Some(1)));
         state.tabs.push(tab(21, "db", Status::Waiting, Some(1)));

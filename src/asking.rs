@@ -85,8 +85,12 @@ pub fn message(sequence: &[u8]) -> Option<String> {
 }
 
 /// Programs choose this text, even remote ones.
-fn clean(text: &str) -> Option<String> {
-    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+pub fn clean(text: &str) -> Option<String> {
+    // These are not seen, and may show the rest in another order.
+    let hidden = |c: &char| {
+        matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{61c}' | '\u{feff}')
+    };
+    let text: String = text.chars().filter(|c| !hidden(c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = text.trim();
     if text.chars().count() > LONGEST {
         return Some(text.chars().take(LONGEST).chain(['…']).collect());

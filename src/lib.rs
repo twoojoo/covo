@@ -12,6 +12,7 @@ pub mod proto;
 pub mod saved;
 pub mod schedule;
 pub mod session;
+pub mod status;
 
 /// Also the name of the desktop file and of the icon.
 pub const APP_ID: &str = "io.github.twoojoo.Covo";

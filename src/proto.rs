@@ -10,14 +10,15 @@ use alacritty_terminal::grid::Dimensions;
 use serde::{Deserialize, Serialize};
 
 use crate::saved::{Command, Project};
+use crate::status::Outcome;
 
 /// Raise when old and new cannot work together. The daemon keeps running across
 /// updates, so they do meet: prefer adding optional fields.
 pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests or settings: older daemons ignore the ones they do not know.
 /// 4 added `Command::notify`, 5 `TabInfo::asking`,
-/// 6 `Command::schedule`, 7 `Schedule::Cron`, 8 the diary.
-pub const REVISION: u32 = 8;
+/// 6 `Command::schedule`, 7 `Schedule::Cron`, 8 the diary, 9 `TabInfo::outcome`.
+pub const REVISION: u32 = 9;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -58,6 +59,9 @@ pub struct TabInfo {
     /// The running command waits for the user, with what it asks.
     #[serde(default)]
     pub asking: Option<String>,
+    /// How its program ended what it was doing, until the user sees it.
+    #[serde(default)]
+    pub outcome: Option<Outcome>,
 }
 
 /// Everything the window shows besides the terminals' contents.
@@ -142,6 +146,8 @@ pub enum Request {
     Forget { entries: Vec<u64> },
     /// Zero turns the diary off and empties it.
     DiaryDays { days: u32 },
+    /// The user is looking at this terminal. Since revision 9.
+    Seen { id: u64 },
     /// End every terminal and the daemon. Must keep working across protocols.
     Shutdown,
 }

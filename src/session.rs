@@ -24,8 +24,9 @@ use alacritty_terminal::vte::ansi::Processor;
 
 use crate::asking::{self, Quiet};
 use crate::diary::Capture;
-use crate::dump::{Unfinished, dump};
+use crate::dump::{BELL, RESET, Unfinished, dump};
 use crate::proto::{self, OUTPUT, Reply, SCREEN, Size};
+use crate::status::{self, Heard, decode_base64};
 
 const BASH_HOOK: &str = include_str!("../data/hook.bash");
 const ZSH_HOOK: &str = include_str!("../data/hook.zsh");
@@ -39,6 +40,13 @@ const DRAIN: Duration = Duration::from_millis(500);
 
 pub enum Note {
     Engine(Event),
+    /// The shell hook.
+    Shell(Report),
+    /// The program says how it is doing.
+    Status(status::Report),
+    /// Some shell, perhaps remote, is back at its prompt.
+    Prompt,
+    Reset,
     /// The program wants the user, perhaps saying why.
     Attention(Option<String>),
     Exited(i32),
@@ -50,14 +58,10 @@ pub struct Proxy(Arc<dyn Fn(Note) + Send + Sync>);
 
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
-        if matches!(event, Event::Bell) {
-            (self.0)(Note::Attention(None));
-        } else if matches!(
+        // Titles and bells are found by `show_output`.
+        if matches!(
             event,
-            Event::Title(_)
-                | Event::PtyWrite(_)
-                | Event::ColorRequest(..)
-                | Event::TextAreaSizeRequest(_)
+            Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_)
         ) {
             (self.0)(Note::Engine(event));
         }
@@ -202,7 +206,6 @@ pub struct Session {
     signal: UnixStream,
     closed: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
-    token: String,
 }
 
 impl Session {
@@ -291,7 +294,6 @@ impl Session {
         });
         thread::spawn({
             let (master, screen, closed) = (master.clone(), screen.clone(), closed.clone());
-            let token = token.clone();
             move || {
                 read_output(tab, &master, wake, &screen, &closed, &token, &*notify);
                 drop(master);
@@ -321,7 +323,6 @@ impl Session {
             signal,
             closed,
             ended,
-            token,
         })
     }
 
@@ -499,11 +500,6 @@ impl Session {
         }
     }
 
-    /// Read a title set by our shell hook. Other titles give `None`.
-    pub fn parse_report(&self, title: &str) -> Option<Report> {
-        parse_report(&self.token, title)
-    }
-
     /// Hang up: the shell and its command are told to end.
     pub fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
@@ -619,30 +615,42 @@ fn show_output(
     let mut screen = screen.lock().unwrap();
     let Screen { term, parser, unfinished, watcher, stale, received, capture, captured } =
         &mut *screen;
-    parser.advance(term, bytes);
     *received += bytes.len() as u64;
     let mut from = 0;
+    // Before the engine, which answers questions: programs ask about OSC 7501 and then
+    // something every terminal answers, and give up if that answer comes first.
     unfinished.feed_with(bytes, |code, end| {
-        // The engine does not know these.
-        if let Some(message) = asking::message(code) {
+        if code == BELL {
+            notify(Note::Attention(None));
+        } else if code == RESET {
+            notify(Note::Reset);
+        } else if code.starts_with(b"\x1b]133;A") {
+            notify(Note::Prompt);
+        } else if let Some(message) = asking::message(code) {
             notify(Note::Attention(Some(message)));
         }
-        // The daemon learns of them too, but not at which point of the output they were.
+        match status::hear(code) {
+            Some(Heard::Query) => notify(Note::Engine(Event::PtyWrite(status::ANSWER.into()))),
+            Some(Heard::Report(report)) => notify(Note::Status(report)),
+            None => (),
+        }
         let title = code.strip_prefix(b"\x1b]2;").and_then(|t| std::str::from_utf8(t).ok());
-        match title.and_then(|t| parse_report(token, t)) {
-            Some(Report::Start(text)) => {
+        let Some(report) = title.and_then(|t| parse_report(token, t)) else { return };
+        match &report {
+            Report::Start(text) => {
                 *capture = Some(Capture::new(text.is_none()));
                 from = end;
             }
-            Some(Report::End(_)) => {
+            Report::End(_) => {
                 if let Some(mut done) = capture.take() {
                     done.add(&bytes[from..end]);
                     captured.push_back(done);
                 }
             }
-            None => (),
         }
+        notify(Note::Shell(report));
     });
+    parser.advance(term, bytes);
     if let Some(capture) = capture {
         capture.add(&bytes[from..]);
     }
@@ -737,28 +745,6 @@ fn parse_report(token: &str, title: &str) -> Option<Report> {
         ("end", status) => status.parse().ok().map(Report::End),
         _ => None,
     }
-}
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let (mut bits, mut count) = (0u32, 0);
-    for byte in text.trim_end_matches('=').bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | value as u32;
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            out.push((bits >> count) as u8);
-        }
-    }
-    Some(out)
 }
 
 fn random_token() -> io::Result<String> {
@@ -916,11 +902,7 @@ mod tests {
             loop {
                 match self.notes.recv_timeout(Duration::from_secs(20)) {
                     Ok(Note::Engine(Event::PtyWrite(text))) => self.session.write(text),
-                    Ok(Note::Engine(Event::Title(title))) => {
-                        if let Some(report) = self.session.parse_report(&title) {
-                            return report;
-                        }
-                    }
+                    Ok(Note::Shell(report)) => return report,
                     Ok(_) => (),
                     Err(_) => panic!("no report. Screen:\n{}", self.session.tail(24)),
                 }
@@ -1013,5 +995,32 @@ mod tests {
             assert_eq!(status, 4, "{}", path.display());
             assert!(session.tail(5).contains("ciao"), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn programs_are_answered_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let size = Size { cols: 80, lines: 24 };
+        let command = r"printf '\a\033]7501;?\a\033[c\033]7501;state=done\a\033]133;A\a\033c'";
+        let bash = Path::new("/bin/bash");
+        let _session = Session::spawn(bash, 1, Path::new("/"), Some(command), size, move |note| {
+            let _ = tx.send(note);
+        })
+        .unwrap();
+        let (mut told, mut answers) = (Vec::new(), Vec::new());
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("no exit") {
+                Note::Attention(None) => told.push("bell"),
+                Note::Status(_) => told.push("status"),
+                Note::Prompt => told.push("prompt"),
+                Note::Reset => told.push("reset"),
+                Note::Engine(Event::PtyWrite(text)) => answers.push(text),
+                Note::Exited(_) => break,
+                _ => (),
+            }
+        }
+        assert_eq!(told, ["bell", "status", "prompt", "reset"]);
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert_eq!(answers[0], status::ANSWER);
     }
 }
