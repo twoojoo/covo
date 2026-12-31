@@ -9,7 +9,7 @@ use std::{fs, mem};
 use serde::{Deserialize, Serialize};
 
 use crate::cron::Cron;
-use crate::saved::home;
+use crate::saved::data_dir;
 
 pub const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 pub const MONTHS: [&str; 12] =
@@ -143,6 +143,22 @@ pub fn moment(at: i64, now: i64) -> String {
     }
 }
 
+/// When something happened, for reading.
+pub fn past(at: i64, now: i64) -> String {
+    let (day, today) = (local(at), local(now));
+    let yesterday = local(now - i64::from(today.tm_hour + 12) * 3600);
+    let same = |other: &libc::tm| (day.tm_year, day.tm_yday) == (other.tm_year, other.tm_yday);
+    let time = format!("{:02}:{:02}", day.tm_hour, day.tm_min);
+    if same(&today) {
+        return time;
+    }
+    if same(&yesterday) {
+        return format!("Yesterday {time}");
+    }
+    let name = DAYS[(day.tm_wday as usize + 6) % 7];
+    format!("{name} {} {} {time}", day.tm_mday, MONTHS[day.tm_mon as usize])
+}
+
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -169,9 +185,7 @@ pub struct Runs {
 
 impl Runs {
     pub fn default_path() -> PathBuf {
-        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-        let data = data.filter(|d| d.is_absolute()).unwrap_or_else(|| home().join(".local/share"));
-        data.join("covo/runs.json")
+        data_dir().join("runs.json")
     }
 
     /// Losing them only means waiting for the next time.
@@ -212,6 +226,9 @@ mod tests {
         // Thursday 31 December 2026, 08:00 in Rome.
         let now = 1_798_700_400;
         assert_eq!(moment(now, now), "08:00");
+        assert_eq!(past(now - 3600, now), "07:00");
+        assert_eq!(past(now - 9 * 3600, now), "Yesterday 23:00");
+        assert_eq!(past(now - 33 * 3600, now), "Tue 29 Dec 23:00");
         let at = |minute, days| Schedule::At { minute, days };
         let next = |s: Schedule, last| moment(s.next(last).unwrap(), last);
 

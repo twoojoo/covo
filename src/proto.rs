@@ -16,8 +16,8 @@ use crate::saved::{Command, Project};
 pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests or settings: older daemons ignore the ones they do not know.
 /// 4 added `Command::notify`, 5 `TabInfo::asking`,
-/// 6 `Command::schedule`, 7 `Schedule::Cron`.
-pub const REVISION: u32 = 7;
+/// 6 `Command::schedule`, 7 `Schedule::Cron`, 8 the diary.
+pub const REVISION: u32 = 8;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -81,6 +81,12 @@ pub struct State {
     /// When scheduled commands start next, in seconds since 1970.
     #[serde(default)]
     pub next: Vec<(u64, i64)>,
+    /// How long the diary lasts; zero is off.
+    #[serde(default)]
+    pub diary_days: u32,
+    /// Goes up when the diary changes.
+    #[serde(default)]
+    pub diary: u64,
 }
 
 impl State {
@@ -100,6 +106,9 @@ pub enum Request {
         folder: Option<PathBuf>,
         #[serde(default)]
         project: Option<u64>,
+        /// Written at the prompt, for the user to run. Since revision 8.
+        #[serde(default)]
+        text: Option<String>,
     },
     Launch { command: u64 },
     Close { id: u64 },
@@ -129,6 +138,10 @@ pub enum Request {
     PutProject { project: Project, tab: Option<u64> },
     RemoveProject { project: u64 },
     MoveProject { project: u64, before: Option<u64> },
+    /// Delete from the diary. Since revision 8, as the next one.
+    Forget { entries: Vec<u64> },
+    /// Zero turns the diary off and empties it.
+    DiaryDays { days: u32 },
     /// End every terminal and the daemon. Must keep working across protocols.
     Shutdown,
 }

@@ -23,6 +23,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::asking::{self, Quiet};
+use crate::diary::Capture;
 use crate::dump::{Unfinished, dump};
 use crate::proto::{self, OUTPUT, Reply, SCREEN, Size};
 
@@ -161,6 +162,10 @@ pub struct Screen {
     stale: bool,
     /// Bytes of output so far.
     received: u64,
+    /// Output of the running command, for the diary.
+    capture: Option<Capture>,
+    /// Of those that ended and that the daemon has not asked for yet.
+    captured: VecDeque<Capture>,
 }
 
 /// What the shell hook tells us.
@@ -258,6 +263,8 @@ impl Session {
             watcher: None,
             stale: false,
             received: 0,
+            capture: command.is_some().then(Capture::default),
+            captured: VecDeque::new(),
         }));
         let master = Arc::new(master);
         let closed = Arc::new(AtomicBool::new(false));
@@ -276,8 +283,9 @@ impl Session {
         });
         thread::spawn({
             let (master, screen, closed) = (master.clone(), screen.clone(), closed.clone());
+            let token = token.clone();
             move || {
-                read_output(tab, &master, wake, &screen, &closed, &*notify);
+                read_output(tab, &master, wake, &screen, &closed, &token, &*notify);
                 drop(master);
                 if !closed.load(Ordering::Acquire) {
                     notify(Note::Exited(status.load(Ordering::Acquire)));
@@ -384,6 +392,13 @@ impl Session {
         let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         // A shell may turn into its only command, keeping the same process.
         (pgrp > 0 && (self.one_shot || pgrp != self.shell_pid)).then_some(pgrp)
+    }
+
+    /// Output of the command that ended, or of the one still running. To be asked once for
+    /// each command, in order.
+    pub fn take_output(&self) -> Option<Capture> {
+        let mut screen = self.screen();
+        screen.captured.pop_front().or_else(|| screen.capture.take())
     }
 
     /// Changes whenever something is printed.
@@ -501,6 +516,7 @@ fn read_output(
     mut wake: UnixStream,
     screen: &Mutex<Screen>,
     closed: &AtomicBool,
+    token: &str,
     notify: &dyn Fn(Note),
 ) {
     let mut buffer = vec![0; 65536];
@@ -552,12 +568,18 @@ fn read_output(
             }
         }
         if length > 0 {
-            show_output(tab, screen, &buffer[..length], notify);
+            show_output(tab, screen, &buffer[..length], token, notify);
         }
     }
 }
 
-fn show_output(tab: u64, screen: &Mutex<Screen>, bytes: &[u8], notify: &dyn Fn(Note)) {
+fn show_output(
+    tab: u64,
+    screen: &Mutex<Screen>,
+    bytes: &[u8],
+    token: &str,
+    notify: &dyn Fn(Note),
+) {
     // Wait before taking the lock, which others need meanwhile.
     let watcher = {
         let mut screen = screen.lock().unwrap();
@@ -569,15 +591,35 @@ fn show_output(tab: u64, screen: &Mutex<Screen>, bytes: &[u8], notify: &dyn Fn(N
     let room = watcher.is_none_or(|w| w.wait_room());
 
     let mut screen = screen.lock().unwrap();
-    let Screen { term, parser, unfinished, watcher, stale, received } = &mut *screen;
+    let Screen { term, parser, unfinished, watcher, stale, received, capture, captured } =
+        &mut *screen;
     parser.advance(term, bytes);
     *received += bytes.len() as u64;
-    // The engine does not know these.
-    unfinished.feed_with(bytes, |code| {
+    let mut from = 0;
+    unfinished.feed_with(bytes, |code, end| {
+        // The engine does not know these.
         if let Some(message) = asking::message(code) {
             notify(Note::Attention(Some(message)));
         }
+        // The daemon learns of them too, but not at which point of the output they were.
+        let title = code.strip_prefix(b"\x1b]2;").and_then(|t| std::str::from_utf8(t).ok());
+        match title.and_then(|t| parse_report(token, t)) {
+            Some(Report::Start(text)) => {
+                *capture = Some(Capture::new(text.is_none()));
+                from = end;
+            }
+            Some(Report::End(_)) => {
+                if let Some(mut done) = capture.take() {
+                    done.add(&bytes[from..end]);
+                    captured.push_back(done);
+                }
+            }
+            None => (),
+        }
     });
+    if let Some(capture) = capture {
+        capture.add(&bytes[from..]);
+    }
     if let Some(client) = watcher
         && !*stale
     {
@@ -662,7 +704,9 @@ fn parse_report(token: &str, title: &str) -> Option<Report> {
     match (parts.next()?, parts.next()?) {
         ("start", text) => {
             let text = String::from_utf8(decode_base64(text)?).ok()?;
-            Some(Report::Start((!text.trim().is_empty()).then_some(text)))
+            // Bash may be set to remember even commands with a space in front: we never do.
+            let hidden = text.trim().is_empty() || text.starts_with(char::is_whitespace);
+            Some(Report::Start((!hidden).then_some(text)))
         }
         ("end", status) => status.parse().ok().map(Report::End),
         _ => None,
@@ -723,6 +767,8 @@ mod tests {
             Some(Report::Start(Some("ls -l".into())))
         );
         assert_eq!(parse_report("t", "covo;t;start;"), Some(Report::Start(None)));
+        // " ls"
+        assert_eq!(parse_report("t", "covo;t;start;IGxz"), Some(Report::Start(None)));
         assert_eq!(parse_report("t", "covo;t;end;127"), Some(Report::End(127)));
     }
 

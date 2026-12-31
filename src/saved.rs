@@ -80,14 +80,24 @@ pub struct Saved {
     /// How long terminals nobody typed in stay open. Zero is forever.
     #[serde(default = "default_close_unused")]
     pub close_unused_secs: u32,
+    /// How many days the diary goes back. Zero is off.
+    #[serde(default = "default_diary_days")]
+    pub diary_days: u32,
+    /// Highest ids ever used: the diary still has what was deleted.
+    #[serde(default)]
+    last_command: u64,
+    #[serde(default)]
+    last_project: u64,
     #[serde(skip)]
     path: PathBuf,
-    #[serde(skip)]
-    next_id: u64,
 }
 
 fn default_close_unused() -> u32 {
     60
+}
+
+fn default_diary_days() -> u32 {
+    30
 }
 
 impl Default for Saved {
@@ -97,8 +107,10 @@ impl Default for Saved {
             projects: Vec::new(),
             folders: Vec::new(),
             close_unused_secs: default_close_unused(),
+            diary_days: default_diary_days(),
+            last_command: 0,
+            last_project: 0,
             path: PathBuf::new(),
-            next_id: 0,
         }
     }
 }
@@ -124,10 +136,11 @@ impl Saved {
             Err(_) => Self::default(),
         };
         saved.path = path;
-        saved.next_id = saved.commands.iter().map(|c| c.id).max().unwrap_or(0);
+        let highest = saved.commands.iter().map(|c| c.id).max().unwrap_or(0);
+        saved.last_command = saved.last_command.max(highest);
         for command in saved.commands.iter_mut().filter(|c| c.id == 0) {
-            saved.next_id += 1;
-            command.id = saved.next_id;
+            saved.last_command += 1;
+            command.id = saved.last_command;
         }
         if !saved.folders.is_empty()
             && let Err(error) = saved.folders_to_projects()
@@ -157,8 +170,10 @@ impl Saved {
     }
 
     fn add_project(&mut self, mut project: Project) -> u64 {
-        project.id = self.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-        let id = project.id;
+        let highest = self.projects.iter().map(|p| p.id).max().unwrap_or(0);
+        let id = self.last_project.max(highest) + 1;
+        self.last_project = id;
+        project.id = id;
         self.projects.push(project);
         id
     }
@@ -177,6 +192,7 @@ impl Saved {
 
     /// Its commands stay, in no project.
     pub fn remove_project(&mut self, id: u64) -> io::Result<()> {
+        self.last_project = self.last_project.max(id);
         self.projects.retain(|p| p.id != id);
         for command in self.commands.iter_mut().filter(|c| c.project == Some(id)) {
             command.project = None;
@@ -198,8 +214,8 @@ impl Saved {
         match self.commands.iter_mut().find(|c| c.id == command.id) {
             Some(old) => *old = command,
             None => {
-                self.next_id += 1;
-                command.id = self.next_id;
+                self.last_command += 1;
+                command.id = self.last_command;
                 self.commands.push(command);
             }
         }
@@ -232,6 +248,11 @@ impl Saved {
         self.store()
     }
 
+    pub fn set_diary_days(&mut self, days: u32) -> io::Result<()> {
+        self.diary_days = days;
+        self.store()
+    }
+
     /// Commands may hold secrets, so only the user can read the file.
     fn store(&self) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
@@ -260,6 +281,12 @@ pub fn move_before<T>(items: &mut Vec<T>, id: u64, before: Option<u64>, key: imp
 
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from)
+}
+
+pub fn data_dir() -> PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let data = data.filter(|d| d.is_absolute()).unwrap_or_else(|| home().join(".local/share"));
+    data.join("covo")
 }
 
 /// Expand a leading `~`; empty means home.
@@ -336,7 +363,10 @@ mod tests {
         assert_eq!(expand(&saved.projects[0].folder), home());
         // Once deleted, it does not come back.
         saved.remove_project(1).unwrap();
-        assert!(Saved::load(path.clone()).0.projects.is_empty());
+        let (mut again, _) = Saved::load(path.clone());
+        assert!(again.projects.is_empty());
+        // Nor does its number, which the diary still knows.
+        assert_eq!(again.put_project(Project::default()).0, 2);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

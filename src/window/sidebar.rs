@@ -237,6 +237,7 @@ impl Covo {
             }
         });
         action("edit-command", |c, id| c.edit_saved(id));
+        action("command-history", |c, id| c.show_history(Some(id)));
         let types = glib::VariantTy::new("(btt)").expect("it is a valid type");
         let move_to = gio::SimpleAction::new("move-to", Some(types));
         let covo = Rc::downgrade(self);
@@ -669,6 +670,7 @@ impl Covo {
             }
             Entry::Command(id) => {
                 add("Edit…", "win.edit-command", id);
+                add("History…", "win.command-history", id);
                 add_moving();
             }
             Entry::Project(_) => (),

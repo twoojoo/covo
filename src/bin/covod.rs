@@ -7,8 +7,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::{fs, io};
 
-use covo_core::saved::Saved;
-use covo_core::schedule::Runs;
+use covo_core::saved::{Saved, data_dir};
 use covo_core::{daemon, proto, session};
 
 fn main() -> ExitCode {
@@ -34,7 +33,7 @@ fn start() -> io::Result<()> {
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     let login = first_since_login(&dir);
-    daemon::run(listener, Saved::default_path(), Runs::default_path(), login);
+    daemon::run(listener, Saved::default_path(), data_dir(), login);
     let _ = fs::remove_file(&path);
     Ok(())
 }

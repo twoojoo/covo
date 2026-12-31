@@ -20,6 +20,7 @@ use crate::view::TermView;
 use automatic::Automatic;
 
 mod automatic;
+mod history;
 mod sidebar;
 
 struct Tab {
@@ -86,6 +87,8 @@ pub struct Covo {
     wants_new: Cell<bool>,
     /// The user agreed to end the old daemon.
     restarting: Cell<bool>,
+    /// While it is open.
+    history: RefCell<Option<Rc<history::History>>>,
 }
 
 impl Covo {
@@ -125,6 +128,14 @@ impl Covo {
         }
         menu.append(Some("Find…"), Some("win.find"));
         menu.append(Some("Go to…"), Some("win.go-to"));
+        let keep = gio::Menu::new();
+        for (label, days) in [("7 days", 7), ("30 days", 30), ("90 days", 90), ("Off", 0)] {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some("app.keep-history"), Some(&days.to_variant()));
+            keep.append_item(&item);
+        }
+        menu.append(Some("History…"), Some("win.history"));
+        menu.append_submenu(Some("Keep history"), &keep);
         menu.append_submenu(Some("Close unused terminals"), &unused);
         menu.append(Some("Stop everything and quit"), Some("app.stop-all"));
         let menu = gtk::MenuButton::builder()
@@ -285,6 +296,7 @@ impl Covo {
             link: RefCell::default(),
             connected: Cell::new(Instant::now()),
             revision: Cell::default(),
+            history: RefCell::default(),
             loaded: Cell::new(false),
             wants_new: Cell::new(false),
             restarting: Cell::new(false),
@@ -331,6 +343,7 @@ impl Covo {
                 tab.view.paste()
             }
         });
+        action("history", &["<Ctrl><Shift>h"], |c| c.show_history(None));
         action("restart", &[], |c| {
             if let Some(tab) = c.selected() {
                 c.request(Request::Restart { id: tab.id });
@@ -414,6 +427,17 @@ impl Covo {
             }
         });
         self.app.add_action(&close_unused);
+
+        let keep_history =
+            gio::SimpleAction::new_stateful("keep-history", Some(glib::VariantTy::INT32), &(-1).to_variant());
+        keep_history.set_enabled(false);
+        let covo = self.clone();
+        keep_history.connect_activate(move |_, days| {
+            if let Some(days) = days.and_then(|d| d.get::<i32>()) {
+                covo.keep_history(days.max(0) as u32);
+            }
+        });
+        self.app.add_action(&keep_history);
 
         // "covo --new-tab", meant for a desktop shortcut.
         let new_tab = gio::SimpleAction::new("new-tab", None);
@@ -644,6 +668,20 @@ impl Covo {
             action.set_enabled(self.revision.get() >= 2);
             action.set_state(&(state.close_unused_secs as i32).to_variant());
         }
+        let action = self.app.lookup_action("keep-history");
+        if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+            action.set_enabled(self.revision.get() >= 8);
+            action.set_state(&(state.diary_days as i32).to_variant());
+        }
+        if (old.diary, old.diary_days) != (state.diary, state.diary_days) {
+            // Once the new state is in place.
+            let covo = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                if let Some(covo) = covo.upgrade() {
+                    covo.update_history();
+                }
+            });
+        }
         if old.folders != state.folders || self.folders.n_items() == 0 {
             self.fill_folders();
         }
@@ -863,7 +901,7 @@ impl Covo {
             }
             None => self.selected().and_then(|t| t.info().folder.clone()),
         };
-        self.request(Request::Open { folder, project });
+        self.request(Request::Open { folder, project, text: None });
     }
 
     fn add(self: &Rc<Self>, info: &TabInfo) {
@@ -1200,7 +1238,8 @@ impl Covo {
     fn open_folder(self: &Rc<Self>, folder: &str) {
         let path = PathBuf::from(folder);
         if path.is_dir() {
-            self.request(Request::Open { folder: Some(path), project: self.project.get() });
+            let project = self.project.get();
+            self.request(Request::Open { folder: Some(path), project, text: None });
             return;
         }
         self.toast(&format!("{} does not exist", shorten(&path)));

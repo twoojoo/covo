@@ -400,17 +400,18 @@ impl Unfinished {
     }
 
     pub fn feed(&mut self, input: &[u8]) {
-        self.feed_with(input, |_| ());
+        self.feed_with(input, |_, _| ());
     }
 
-    /// Also hand over each OSC or similar code as it ends, without its last byte.
-    pub fn feed_with(&mut self, input: &[u8], mut found: impl FnMut(&[u8])) {
-        for &byte in input {
+    /// Also hand over each OSC or similar code as it ends, without its last byte, and how
+    /// much of the input was read by then.
+    pub fn feed_with(&mut self, input: &[u8], mut found: impl FnMut(&[u8], usize)) {
+        for (at, &byte) in input.iter().enumerate() {
             let before = self.state;
             self.state = Self::next(before, byte);
             if self.state == Scan::Text {
                 if matches!((before, byte), (Scan::String, 0x07) | (Scan::StringEscape, b'\\')) {
-                    found(&self.bytes);
+                    found(&self.bytes, at + 1);
                 }
                 self.bytes.clear();
             } else {

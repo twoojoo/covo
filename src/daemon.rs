@@ -7,17 +7,20 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::TermMode;
 
 use crate::colors::Palette;
 use crate::proto::{self, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State, Status};
+use crate::diary::{self, Entry};
 use crate::proto::{TabInfo, take_id};
-use crate::saved::{Command, Saved, expand, home, move_before};
+use crate::saved::{Command, Saved, expand, home, move_before, shorten};
 use crate::schedule::{self, Runs};
 use crate::session::{Client, Note, Report, Session, paste};
 
@@ -27,6 +30,8 @@ const NAMING_DELAY: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_secs(1);
 /// The hook reports before the shell has drawn its prompt: let it get ready.
 const PROMPT_DELAY: Duration = Duration::from_millis(80);
+/// Without the hook, how long a shell takes to be ready.
+const SHELL_DELAY: Duration = Duration::from_millis(700);
 /// Longest pause before a kept-alive command starts again.
 const MAX_RETRY_SECS: u64 = 30;
 /// A run this long counts as working, so the next pause is short again.
@@ -54,12 +59,14 @@ enum Message {
     /// From the session with this number.
     Note(u64, Note),
     Problem(String),
+    DiaryChanged,
 }
 
 enum Timer {
     Name { tab: u64, serial: u64 },
     RunAgain { tab: u64 },
     Retry { tab: u64, session: u64 },
+    Type { tab: u64 },
     Poll,
 }
 
@@ -90,6 +97,17 @@ struct Tab {
     /// Not for saved commands, which have their own.
     project: Option<u64>,
     asking: Asking,
+    /// The running command, for the diary.
+    draft: Option<Draft>,
+    /// To write at the first prompt.
+    text: Option<String>,
+}
+
+struct Draft {
+    id: u64,
+    started: Instant,
+    command: String,
+    folder: Option<PathBuf>,
 }
 
 /// Whether the running command waits for the user.
@@ -201,6 +219,9 @@ struct Daemon {
     /// How many times in a row each kept-alive command stopped early.
     retries: HashMap<u64, u32>,
     failures: HashMap<u64, String>,
+    diary: diary::Writer,
+    diary_changes: u64,
+    last_entry: u64,
     runs: Runs,
     /// Time of the last check of scheduled commands, and when they may start again.
     checked: i64,
@@ -219,9 +240,17 @@ struct Daemon {
     at_login: Sender<bool>,
 }
 
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_terminate(_: i32) {
+    TERMINATED.store(true, Ordering::Relaxed);
+}
+
 /// Serve until asked to shut down. `login` is set for the first run since the user logged in.
-pub fn run(listener: UnixListener, saved: PathBuf, runs: PathBuf, login: bool) {
+pub fn run(listener: UnixListener, saved: PathBuf, data: PathBuf, login: bool) {
     let (tx, rx) = mpsc::channel();
+    let terminate = on_terminate as extern "C" fn(i32);
+    unsafe { libc::signal(libc::SIGTERM, terminate as libc::sighandler_t) };
     thread::spawn({
         let tx = tx.clone();
         move || {
@@ -246,6 +275,15 @@ pub fn run(listener: UnixListener, saved: PathBuf, runs: PathBuf, login: bool) {
             }
         }
     });
+    let diary = diary::Writer::new(data.join("diary"), saved.diary_days, {
+        let tx = tx.clone();
+        move |result| {
+            let _ = tx.send(match result {
+                Ok(()) => Message::DiaryChanged,
+                Err(error) => Message::Problem(format!("Could not write the history: {error}")),
+            });
+        }
+    });
     let mut daemon = Daemon {
         tx,
         timers: vec![(Instant::now() + POLL, Timer::Poll)],
@@ -255,7 +293,10 @@ pub fn run(listener: UnixListener, saved: PathBuf, runs: PathBuf, login: bool) {
         kept: HashSet::new(),
         retries: HashMap::new(),
         failures: HashMap::new(),
-        runs: Runs::load(runs),
+        diary,
+        diary_changes: 0,
+        last_entry: 0,
+        runs: Runs::load(data.join("runs.json")),
         checked: schedule::now(),
         settled: schedule::now() + SETTLE,
         client: None,
@@ -283,7 +324,13 @@ impl Daemon {
         while !self.quit {
             let next = self.timers.iter().map(|(at, _)| *at).min();
             let wait = next.map_or(POLL, |at| at.saturating_duration_since(Instant::now()));
-            match rx.recv_timeout(wait) {
+            let message = rx.recv_timeout(wait);
+            // The session is over and everything is being stopped: that is not news.
+            if TERMINATED.load(Ordering::Relaxed) {
+                self.finish();
+                break;
+            }
+            match message {
                 Ok(message) => self.handle(message),
                 Err(RecvTimeoutError::Timeout) => (),
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -344,6 +391,8 @@ impl Daemon {
             kept,
             failures,
             next: self.scheduled().filter_map(|(id, at)| Some((id, at?.max(self.settled)))).collect(),
+            diary_days: self.saved.diary_days,
+            diary: self.diary_changes,
         };
         if self.sent.as_ref() != Some(&state) {
             self.sent = Some(state.clone());
@@ -393,6 +442,7 @@ impl Daemon {
                 }
             }
             Message::Problem(text) => self.problem(text),
+            Message::DiaryChanged => self.diary_changes += 1,
             // From a window that was replaced.
             _ => (),
         }
@@ -463,9 +513,15 @@ impl Daemon {
                 }
             }
             Request::Theme { dark } => self.dark = dark,
-            Request::Open { folder, project } => {
+            Request::Open { folder, project, text } => {
                 let folder = folder.filter(|d| d.is_dir()).unwrap_or_else(home);
-                self.open(folder, None, self.known(project), true)
+                let id = self.open(folder, None, self.known(project), true);
+                if let Some(tab) = id.and_then(|id| self.tab(id)) {
+                    tab.text = text.filter(|t| !t.is_empty());
+                    if let (Some(_), false, id) = (&tab.text, tab.session.hooked, tab.id) {
+                        self.after(SHELL_DELAY, Timer::Type { tab: id });
+                    }
+                }
             }
             Request::Launch { command } => self.launch(command),
             Request::Close { id } => {
@@ -534,13 +590,24 @@ impl Daemon {
                 let result = self.saved.set_close_unused(secs);
                 self.report(result);
             }
-            Request::Shutdown => {
-                self.tabs.iter().for_each(|t| t.session.close());
-                // Let them end by themselves before the service manager steps in.
-                thread::sleep(Duration::from_millis(200));
-                self.quit = true;
+            Request::Forget { entries } => self.diary.forget(entries),
+            Request::DiaryDays { days } => {
+                let result = self.saved.set_diary_days(days);
+                self.report(result);
+                self.diary.keep(days);
             }
+            Request::Shutdown => self.finish(),
         }
+    }
+
+    fn finish(&mut self) {
+        for index in 0..self.tabs.len() {
+            self.record(index, None, false);
+        }
+        self.tabs.iter().for_each(|t| t.session.close());
+        // Let them end by themselves before the service manager steps in.
+        thread::sleep(Duration::from_millis(200));
+        self.quit = true;
     }
 
     fn report(&self, result: io::Result<()>) {
@@ -574,6 +641,21 @@ impl Daemon {
             Timer::Retry { tab, session } => {
                 if self.tab(tab).is_some_and(|t| t.session_number == session) {
                     self.start_again(tab);
+                }
+            }
+            Timer::Type { tab } => {
+                if let Some(tab) = self.tab(tab)
+                    && let Some(text) = tab.text.take()
+                {
+                    let mode = *tab.session.screen().term.mode();
+                    // Only the user runs it.
+                    let text = if mode.contains(TermMode::BRACKETED_PASTE) {
+                        text
+                    } else {
+                        text.replace(['\r', '\n'], " ")
+                    };
+                    tab.used = true;
+                    tab.session.write(paste(&text, mode));
                 }
             }
             Timer::Poll => {
@@ -655,7 +737,7 @@ impl Daemon {
         project.filter(|p| self.saved.has_project(*p))
     }
 
-    fn open(&mut self, folder: PathBuf, saved: Option<Command>, project: Option<u64>, show: bool) {
+    fn open(&mut self, folder: PathBuf, saved: Option<Command>, project: Option<u64>, show: bool) -> Option<u64> {
         let id = self.number();
         // Most likely the window will show it as large as the others.
         let size = self.selected.and_then(|s| self.tab(s)).map(|t| t.size);
@@ -665,9 +747,10 @@ impl Daemon {
             Ok(spawned) => spawned,
             Err(error) => {
                 self.problem(format!("Could not open the terminal: {error}"));
-                return;
+                return None;
             }
         };
+        let draft = command.clone().map(|c| self.draft(c, Some(folder.clone())));
         self.tabs.push(Tab {
             id,
             session,
@@ -687,13 +770,50 @@ impl Daemon {
             hidden: !show,
             project,
             asking: Asking::default(),
+            draft,
+            text: None,
         });
         if show {
             self.select = Some(id);
         }
+        Some(id)
+    }
+
+    fn draft(&mut self, command: String, folder: Option<PathBuf>) -> Draft {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        // Two may start together.
+        self.last_entry = (now.as_micros() as u64).max(self.last_entry + 1);
+        Draft { id: self.last_entry, started: Instant::now(), command, folder }
+    }
+
+    /// Put the command of this terminal in the diary, now that it ended.
+    fn record(&mut self, index: usize, status: Option<i32>, stopped: bool) {
+        let tab = &mut self.tabs[index];
+        let output = tab.session.take_output();
+        // Missing when the user hid the command from the shell's history.
+        let (Some(draft), Some(output)) = (tab.draft.take(), output) else { return };
+        if self.saved.diary_days == 0 {
+            return;
+        }
+        let entry = Entry {
+            id: draft.id,
+            command: draft.command,
+            name: tab.saved.as_ref().map(|s| s.name().to_owned()),
+            saved: tab.saved_id(),
+            folder: draft.folder.as_deref().map(shorten).unwrap_or_default(),
+            project: tab.saved.as_ref().map_or(tab.project, |s| s.project),
+            millis: draft.started.elapsed().as_millis() as u64,
+            status,
+            stopped,
+            ..Default::default()
+        };
+        self.diary.add(entry, output, tab.size);
     }
 
     fn close(&mut self, id: u64) {
+        if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+            self.record(index, None, false);
+        }
         self.tabs.retain(|t| t.id != id);
         if self.selected == Some(id) {
             self.selected = None;
@@ -717,7 +837,14 @@ impl Daemon {
     }
 
     fn started(&mut self, index: usize, command: Option<String>) {
+        let tab = &self.tabs[index];
+        // Without the hook there is no telling its output from the rest.
+        let recorded = command.clone().filter(|_| tab.session.hooked);
+        // The command may be changing it right now.
+        let folder = tab.folder.clone();
+        let draft = recorded.map(|c| self.draft(c, folder));
         let tab = &mut self.tabs[index];
+        tab.draft = draft;
         tab.serial += 1;
         tab.used = true;
         tab.stops = 0;
@@ -730,14 +857,20 @@ impl Daemon {
 
     fn ended(&mut self, index: usize, status: i32) {
         let tab = &mut self.tabs[index];
+        let id = tab.id;
+        tab.folder = tab.session.cwd().or(tab.folder.take());
         // The prompt also comes back after an empty line.
         if !tab.running() {
+            if tab.text.is_some() {
+                self.after(PROMPT_DELAY, Timer::Type { tab: id });
+            }
             return;
         }
-        let id = tab.id;
         // 130 is Ctrl+C.
         let wanted = tab.stops > 0 || tab.restarting || status == 130;
         let failed = status != 0 && !wanted;
+        self.record(index, Some(status), wanted);
+        let tab = &mut self.tabs[index];
         tab.status = if failed { Status::Failed(status) } else { Status::Idle };
         tab.stops = 0;
         if failed && tab.current.is_some() {
@@ -984,6 +1117,7 @@ impl Daemon {
                 .ok()
         });
         let client = self.client.clone();
+        let draft = self.draft(command.command.clone(), Some(expand(&command.folder)));
         let Some(tab) = self.tab(id) else { return };
         let Some((session, number)) = spawned else {
             self.release(id);
@@ -1001,6 +1135,7 @@ impl Daemon {
         tab.restarting = false;
         tab.started = Instant::now();
         tab.asking = Asking::default();
+        tab.draft = Some(draft);
     }
 
     /// The command of a one-command terminal ended: so does the terminal.
@@ -1008,12 +1143,21 @@ impl Daemon {
         let tab = &mut self.tabs[index];
         let (id, session) = (tab.id, tab.session_number);
         let Some(command) = tab.saved.clone() else { return };
+        let wanted = tab.stops > 0 || tab.restarting || status == 130;
+        let steady = tab.started.elapsed() >= STEADY;
+        // One that keeps failing would fill the diary with the same lines.
+        let again = self.kept.contains(&command.id) && !steady;
+        let failures = self.retries.get(&command.id).copied().unwrap_or(0);
+        if !again || failures < NOTIFY_AFTER {
+            self.record(index, Some(status), wanted);
+        } else {
+            self.tabs[index].draft = None;
+        }
+        let tab = &mut self.tabs[index];
         if tab.restarting {
             self.start_again(id);
             return;
         }
-        let wanted = tab.stops > 0 || status == 130;
-        let steady = tab.started.elapsed() >= STEADY;
         let took = format!("Took {}", duration(tab.started.elapsed()));
         let tail = tab.session.tail(3);
         let kept = self.kept.contains(&command.id);
@@ -1062,7 +1206,7 @@ impl Daemon {
 }
 
 /// The two largest units are enough.
-fn duration(time: Duration) -> String {
+pub fn duration(time: Duration) -> String {
     let secs = time.as_secs();
     match (secs / 3600, secs / 60 % 60, secs % 60) {
         (0, 0, s) => format!("{s} s"),

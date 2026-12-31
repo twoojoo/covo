@@ -54,6 +54,13 @@ Alacritty's engine (`alacritty_terminal`).
   Full screen programs and agents must ask for attention themselves, with the terminal bell
   or an OSC 9 / OSC 777 message. Claude Code does with `"preferredNotifChannel":
   "terminal_bell"` in `~/.claude/settings.json`.
+- **History** (`Ctrl+Shift+H`) has the commands you ran and their output, once they end: search
+  both, copy them, put a command back at the prompt of a new terminal, or delete it. Right
+  click a saved command for its runs only. It goes back 30 days and up to 500 MB, with the
+  last 1 MB or 10,000 lines of each output; change it or turn it off in **Menu > Keep
+  history**. It is in `~/.local/share/covo/diary`, readable only by you, but **output may
+  contain secrets**: start a command with a space and neither it nor its output is recorded.
+  With shells other than bash only saved commands are.
 - Projects, commands and settings are kept in `~/.config/covo/saved.json`. Folders saved with
   earlier versions become projects; the file as it was stays in `saved.json.before-projects`.
 - A notification tells you when a command fails, unless you are looking at its terminal. Saved
@@ -67,6 +74,7 @@ Alacritty's engine (`alacritty_terminal`).
 | `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` | Previous / next project |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Ctrl+Shift+F` | Find; then `Enter` / `Shift+Enter` for older / newer, `Esc` to close |
+| `Ctrl+Shift+H` | History of commands and their output |
 | `Ctrl+K` | Go to a terminal, command or project |
 | `Ctrl+click` | Open a link |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Larger / smaller / normal text |
