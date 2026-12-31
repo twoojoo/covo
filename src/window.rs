@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use covo_core::proto::{PROTOCOL, Reply, Request, State, Status, TabInfo};
-use covo_core::saved::{Command, Project, expand, shorten};
+use covo_core::saved::{Command, Project, expand, project_of, shorten};
 use covo_core::schedule;
 use gtk::{gio, glib, pango};
 
@@ -85,6 +85,7 @@ pub struct Covo {
     loaded: Cell<bool>,
     /// A new terminal was asked for before that.
     wants_new: Cell<bool>,
+    wants_folder: RefCell<Option<PathBuf>>,
     /// The user agreed to end the old daemon.
     restarting: Cell<bool>,
     /// While it is open.
@@ -299,6 +300,7 @@ impl Covo {
             history: RefCell::default(),
             loaded: Cell::new(false),
             wants_new: Cell::new(false),
+            wants_folder: RefCell::default(),
             restarting: Cell::new(false),
         });
         covo.setup();
@@ -448,6 +450,17 @@ impl Covo {
         });
         self.app.add_action(&new_tab);
 
+        // "covo <folder>".
+        let new_tab_in = gio::SimpleAction::new("new-tab-in", Some(glib::VariantTy::STRING));
+        let covo = self.clone();
+        new_tab_in.connect_activate(move |_, folder| {
+            if let Some(folder) = folder.and_then(|f| f.str()) {
+                covo.open_in(folder.into());
+                summon(&covo.window);
+            }
+        });
+        self.app.add_action(&new_tab_in);
+
         // Clicking a notification.
         let show = gio::SimpleAction::new("show", Some(glib::VariantTy::UINT64));
         let covo = self.clone();
@@ -557,10 +570,12 @@ impl Covo {
             News::Reply(Reply::Hello { revision, .. }) => self.revision.set(revision),
             News::Reply(Reply::State(state)) => {
                 self.apply(state);
-                if !self.loaded.replace(true)
-                    && (self.wants_new.replace(false) || self.none_visible())
-                {
-                    self.open();
+                if !self.loaded.replace(true) {
+                    if let Some(folder) = self.wants_folder.take() {
+                        self.open_in(folder);
+                    } else if self.wants_new.replace(false) || self.none_visible() {
+                        self.open();
+                    }
                 }
             }
             News::Reply(Reply::Select { id }) => self.show_tab(id),
@@ -1234,6 +1249,16 @@ impl Covo {
     }
 
     // ---- Folders ---------------------------------------------------
+
+    /// A new terminal in this folder and in the project it belongs to, whatever is in view.
+    fn open_in(self: &Rc<Self>, folder: PathBuf) {
+        if !self.loaded.get() {
+            self.wants_folder.replace(Some(folder));
+            return;
+        }
+        let project = project_of(&self.state.borrow().projects, &folder);
+        self.request(Request::Open { folder: Some(folder), project, text: None });
+    }
 
     fn open_folder(self: &Rc<Self>, folder: &str) {
         let path = PathBuf::from(folder);

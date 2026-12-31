@@ -8,10 +8,11 @@ use std::process::{Command, ExitCode};
 use std::{fs, io};
 
 use covo_core::saved::{Saved, data_dir};
-use covo_core::{daemon, proto, session};
+use covo_core::{ask, daemon, proto, session};
 
 fn main() -> ExitCode {
-    if covo_core::print_version("covod") {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("covod {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     match start() {
@@ -35,9 +36,13 @@ fn start() -> io::Result<()> {
     // Left by one that did not end well: nobody else has the lock.
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
+    let asks = ask::socket_path();
+    let _ = fs::remove_file(&asks);
+    let questions = UnixListener::bind(&asks)?;
     let login = first_since_login(&dir);
-    daemon::run(listener, Saved::default_path(), data_dir(), login);
+    daemon::run(listener, questions, Saved::default_path(), data_dir(), login);
     let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&asks);
     Ok(())
 }
 

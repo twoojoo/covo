@@ -49,6 +49,18 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-31">
+      <description>
+        <p>Covo from the command line:</p>
+        <ul>
+          <li>Open a terminal in a folder with "covo ."</li>
+          <li>Run something in Covo with "covo run"</li>
+          <li>List, start, stop and read saved commands with "covo cmd"</li>
+          <li>List projects with "covo project"</li>
+          <li>Completion with Tab in bash</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-31">
       <description>
         <p>First release.</p>

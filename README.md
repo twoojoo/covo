@@ -97,6 +97,27 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 `covo --new-tab` opens a new terminal and goes to the window, switching workspace if
 needed: handy as a GNOME shortcut (Settings > Keyboard).
 
+## From the command line
+
+```sh
+covo .                           # new terminal in this folder
+covo run -- npm run build        # run something in Covo: it goes on without this terminal
+covo cmd                         # saved commands, with their state
+covo cmd start port-forward-db   # also stop, restart, logs
+covo project                     # projects
+```
+
+- Commands and projects go by name or by slug, its short form without spaces: "Port forward DB"
+  is `port-forward-db`. Both change when you rename it; the **id** in the first column never
+  does, so in scripts use `covo cmd start --id 1`.
+- `covo run` and `covo .` use the project the folder belongs to, the innermost if there are
+  more. `covo run --project my-api -- make` runs in the folder of that project instead.
+- `covo run` starts from the usual environment of your terminals, without the variables set
+  only in the current shell. Its terminal stays open, to read the output.
+- `covo cmd --json` and `covo project --json` are for other programs. Exit codes: 0 done,
+  1 failed, 2 wrong usage.
+- Tab completes commands, projects and options in bash. `covo --help` tells the rest.
+
 ## Installation
 
 For GNOME 48 or later on x86_64: Debian 13, Ubuntu 25.04, Fedora 42 and newer. One command
@@ -134,7 +155,8 @@ tries them on clean systems and `scripts/key.sh` signs them.
   commands, keep alive. It does not use GTK. It starts when the window first opens, or at login if some
   command asks for it (Covo enables and disables the service by itself), and stops at logout.
 - `covo`, the window: draws and passes on the keys. It connects to a socket in
-  `$XDG_RUNTIME_DIR/covo/` that only the user can access (`src/proto.rs`).
+  `$XDG_RUNTIME_DIR/covo/` that only the user can access (`src/proto.rs`). The command line has
+  a socket of its own (`src/ask.rs`), so it never takes the place of the window.
 - When the window connects, the daemon sends it the screen rebuilt as control codes
   (`src/dump.rs`), then the output as it comes.
 - Updating the window stops nothing. An updated daemon is used only after **Stop

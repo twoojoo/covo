@@ -16,6 +16,7 @@ use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::TermMode;
 
+use crate::ask::{self, Answer, Ask};
 use crate::colors::Palette;
 use crate::proto::{self, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State, Status};
 use crate::diary::{self, Entry};
@@ -52,6 +53,8 @@ const NOTIFY_AFTER: u32 = 5;
 enum Message {
     Connected(UnixStream),
     Request(u64, Request),
+    /// From the command line.
+    Ask(Ask, Sender<Answer>),
     Input(u64, u64, Vec<u8>),
     Disconnected(u64),
     /// The window received everything after falling behind.
@@ -99,8 +102,8 @@ struct Tab {
     asking: Asking,
     /// The running command, for the diary.
     draft: Option<Draft>,
-    /// To write at the first prompt.
-    text: Option<String>,
+    /// To write at the first prompt, and whether to run it as well.
+    text: Option<(String, bool)>,
 }
 
 struct Draft {
@@ -247,7 +250,7 @@ extern "C" fn on_terminate(_: i32) {
 }
 
 /// Serve until asked to shut down. `login` is set for the first run since the user logged in.
-pub fn run(listener: UnixListener, saved: PathBuf, data: PathBuf, login: bool) {
+pub fn run(listener: UnixListener, questions: UnixListener, saved: PathBuf, data: PathBuf, login: bool) {
     let (tx, rx) = mpsc::channel();
     let terminate = on_terminate as extern "C" fn(i32);
     unsafe { libc::signal(libc::SIGTERM, terminate as libc::sighandler_t) };
@@ -259,6 +262,14 @@ pub fn run(listener: UnixListener, saved: PathBuf, data: PathBuf, login: bool) {
                     break;
                 }
             }
+        }
+    });
+    ask::serve(questions, {
+        let tx = tx.clone();
+        move |ask| {
+            let (answer, answers) = mpsc::channel();
+            tx.send(Message::Ask(ask, answer)).ok()?;
+            answers.recv().ok()
         }
     });
     let (saved, problem) = Saved::load(saved);
@@ -377,11 +388,22 @@ impl Daemon {
         if self.client.is_none() {
             return;
         }
+        let state = self.state();
+        if self.sent.as_ref() != Some(&state) {
+            self.sent = Some(state.clone());
+            self.reply(&Reply::State(state));
+        }
+        if let Some(id) = self.select.take() {
+            self.reply(&Reply::Select { id });
+        }
+    }
+
+    fn state(&mut self) -> State {
         let mut failures: Vec<_> = self.failures.iter().map(|(k, v)| (*k, v.clone())).collect();
         failures.sort();
         let mut kept: Vec<_> = self.kept.iter().copied().collect();
         kept.sort();
-        let state = State {
+        State {
             tabs: self.tabs.iter_mut().map(Tab::info).collect(),
             selected: self.selected,
             commands: self.saved.commands.clone(),
@@ -393,13 +415,6 @@ impl Daemon {
             next: self.scheduled().filter_map(|(id, at)| Some((id, at?.max(self.settled)))).collect(),
             diary_days: self.saved.diary_days,
             diary: self.diary_changes,
-        };
-        if self.sent.as_ref() != Some(&state) {
-            self.sent = Some(state.clone());
-            self.reply(&Reply::State(state));
-        }
-        if let Some(id) = self.select.take() {
-            self.reply(&Reply::Select { id });
         }
     }
 
@@ -440,6 +455,9 @@ impl Daemon {
                 if let Some(index) = tab {
                     self.note(index, note);
                 }
+            }
+            Message::Ask(ask, answer) => {
+                let _ = answer.send(self.answer(ask));
             }
             Message::Problem(text) => self.problem(text),
             Message::DiaryChanged => self.diary_changes += 1,
@@ -516,11 +534,8 @@ impl Daemon {
             Request::Open { folder, project, text } => {
                 let folder = folder.filter(|d| d.is_dir()).unwrap_or_else(home);
                 let id = self.open(folder, None, self.known(project), true);
-                if let Some(tab) = id.and_then(|id| self.tab(id)) {
-                    tab.text = text.filter(|t| !t.is_empty());
-                    if let (Some(_), false, id) = (&tab.text, tab.session.hooked, tab.id) {
-                        self.after(SHELL_DELAY, Timer::Type { tab: id });
-                    }
+                if let (Some(id), Some(text)) = (id, text.filter(|t| !t.is_empty())) {
+                    self.type_later(id, text, false);
                 }
             }
             Request::Launch { command } => self.launch(command),
@@ -600,6 +615,75 @@ impl Daemon {
         }
     }
 
+    /// Unlike the window's requests, these do not change what the user is looking at.
+    fn answer(&mut self, ask: Ask) -> Answer {
+        let problem = |text: String| Answer::Problem { text };
+        let command = match ask {
+            Ask::State => return Answer::State(Box::new(self.state())),
+            Ask::Run { folder, project, command } => {
+                if !folder.is_dir() {
+                    return problem(format!("Folder {} does not exist", folder.display()));
+                }
+                let select = self.select;
+                let id = self.open(folder, None, self.known(project), true);
+                self.select = select;
+                let Some(id) = id else { return problem("Could not open the terminal".into()) };
+                if let Some(tab) = self.tab(id) {
+                    tab.command = Some(command.clone());
+                }
+                self.type_later(id, command, true);
+                return Answer::Done;
+            }
+            Ask::Start { command }
+            | Ask::Stop { command }
+            | Ask::Restart { command }
+            | Ask::Output { command } => command,
+        };
+        let tab = self.tabs.iter().find(|t| t.saved_id() == Some(command));
+        match (ask, tab.map(|t| (t.id, t.status))) {
+            (Ask::Output { .. }, Some(_)) => {
+                Answer::Output { text: tab.map(|t| t.session.text()).unwrap_or_default() }
+            }
+            (Ask::Output { .. } | Ask::Stop { .. }, None) => Answer::Already,
+            (Ask::Stop { .. }, Some((id, _))) => {
+                self.stop(id);
+                Answer::Done
+            }
+            (Ask::Start { .. }, Some((_, Status::Running))) => Answer::Already,
+            (_, Some((id, _))) => {
+                self.restart(id);
+                Answer::Done
+            }
+            (_, None) => {
+                let saved = self.saved.commands.iter().find(|c| c.id == command).cloned();
+                let Some(saved) = saved else { return problem("It was deleted".into()) };
+                let folder = expand(&saved.folder);
+                if !folder.is_dir() {
+                    return problem(format!("Folder {} does not exist", saved.folder));
+                }
+                let select = self.select;
+                self.start(saved, folder, true);
+                self.select = select;
+                if self.tabs.iter().any(|t| t.saved_id() == Some(command)) {
+                    Answer::Done
+                } else {
+                    problem("Could not open the terminal".into())
+                }
+            }
+        }
+    }
+
+    /// Write something at the first prompt of a new terminal.
+    fn type_later(&mut self, id: u64, text: String, run: bool) {
+        let Some(tab) = self.tab(id) else { return };
+        tab.text = Some((text, run));
+        // From now, or it may count as unused before the shell is ready.
+        tab.used = true;
+        if !tab.session.hooked {
+            self.after(SHELL_DELAY, Timer::Type { tab: id });
+        }
+    }
+
     fn finish(&mut self) {
         for index in 0..self.tabs.len() {
             self.record(index, None, false);
@@ -645,17 +729,20 @@ impl Daemon {
             }
             Timer::Type { tab } => {
                 if let Some(tab) = self.tab(tab)
-                    && let Some(text) = tab.text.take()
+                    && let Some((text, run)) = tab.text.take()
                 {
                     let mode = *tab.session.screen().term.mode();
-                    // Only the user runs it.
-                    let text = if mode.contains(TermMode::BRACKETED_PASTE) {
+                    // Unless asked to, only the user runs it.
+                    let text = if run || mode.contains(TermMode::BRACKETED_PASTE) {
                         text
                     } else {
                         text.replace(['\r', '\n'], " ")
                     };
-                    tab.used = true;
-                    tab.session.write(paste(&text, mode));
+                    let mut bytes = paste(&text, mode);
+                    if run {
+                        bytes.push(b'\r');
+                    }
+                    tab.session.write(bytes);
                 }
             }
             Timer::Poll => {

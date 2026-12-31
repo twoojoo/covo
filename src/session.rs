@@ -473,6 +473,24 @@ impl Session {
         lines[lines.len().saturating_sub(count)..].join("\n")
     }
 
+    /// All that is left of the output, for reading.
+    pub fn text(&self) -> String {
+        let term = &self.screen().term;
+        let start = Point::new(term.topmost_line(), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let text = term.bounds_to_string(start, end);
+        let lines: Vec<_> = text.lines().map(str::trim_end).collect();
+        let text = lines.join("\n").trim_end().to_owned();
+        // Printed by an interactive bash as it ends.
+        let ended = self.one_shot && self.ended.load(Ordering::Acquire);
+        match text.strip_suffix("exit") {
+            Some(rest) if ended && (rest.is_empty() || rest.ends_with('\n')) => {
+                rest.trim_end().to_owned()
+            }
+            _ => text,
+        }
+    }
+
     /// Read a title set by our shell hook. Other titles give `None`.
     pub fn parse_report(&self, title: &str) -> Option<Report> {
         parse_report(&self.token, title)

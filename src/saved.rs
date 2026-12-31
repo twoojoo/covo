@@ -58,6 +58,16 @@ impl Project {
     }
 }
 
+/// The project a folder belongs to: the innermost, as one may contain others.
+pub fn project_of(projects: &[Project], folder: &Path) -> Option<u64> {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
+    let folder = real(folder);
+    let inside = projects.iter().map(|p| (real(&expand(&p.folder)), p.id));
+    let inside = inside.filter(|(root, _)| folder.starts_with(root));
+    // The first of those with the same folder.
+    inside.rev().max_by_key(|(root, _)| root.components().count()).map(|(_, id)| id)
+}
+
 impl Command {
     pub fn name(&self) -> &str {
         if self.label.is_empty() {
@@ -152,6 +162,15 @@ impl Saved {
             command.project = command.project.filter(|p| known.contains(p));
         }
         (saved, problem)
+    }
+
+    /// As it is in the file, for reading only: not even an unreadable file is touched.
+    pub fn peek(path: &Path) -> io::Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::first()),
+            Err(error) => Err(error),
+        }
     }
 
     /// What there is before anything is saved.

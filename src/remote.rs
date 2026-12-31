@@ -3,17 +3,16 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
+use covo_core::ask;
 use covo_core::proto::{
     self, FrameReader, INPUT, JSON, OUTPUT, Reply, Request, SCREEN, Size, take_id, take_u16,
 };
@@ -132,7 +131,7 @@ pub struct Link {
 impl Link {
     /// Connect to the daemon, starting it if needed.
     pub fn open() -> io::Result<(Self, async_channel::Receiver<News>)> {
-        let stream = connect()?;
+        let stream = ask::connect(&proto::socket_path())?;
         let out = Arc::new(Mutex::new(stream.try_clone()?));
         let remotes = Remotes::default();
         let (news, receiver) = async_channel::unbounded();
@@ -235,40 +234,4 @@ fn listen(
             frames.stream().set_read_timeout(None)?;
         }
     }
-}
-
-fn connect() -> io::Result<UnixStream> {
-    let path = proto::socket_path();
-    if let Ok(stream) = UnixStream::connect(&path) {
-        return Ok(stream);
-    }
-    start_daemon()?;
-    let start = Instant::now();
-    loop {
-        match UnixStream::connect(&path) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if start.elapsed() > Duration::from_secs(5) => return Err(error),
-            Err(_) => thread::sleep(Duration::from_millis(20)),
-        }
-    }
-}
-
-/// As a service when installed, so that it does not belong to the window's own group
-/// of processes. Otherwise directly, from next to this program.
-fn start_daemon() -> io::Result<()> {
-    let service = Command::new("systemctl")
-        .args(["--user", "start", "covo.service"])
-        .stderr(Stdio::null())
-        .status();
-    if service.is_ok_and(|s| s.success()) {
-        return Ok(());
-    }
-    let mut daemon = Command::new(std::env::current_exe()?.with_file_name("covod"));
-    daemon.stdin(Stdio::null()).stdout(Stdio::null());
-    unsafe {
-        daemon.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
-    }
-    let mut child = daemon.spawn()?;
-    thread::spawn(move || child.wait());
-    Ok(())
 }

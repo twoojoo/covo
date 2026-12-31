@@ -10,6 +10,7 @@ desktop=$share/applications/$id.desktop
 icon=$share/icons/hicolor/scalable/apps/$id.svg
 metainfo=$share/metainfo/$id.metainfo.xml
 doc=$share/doc/covo
+completion=$share/bash-completion/completions/covo
 unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/covo.service
 
 have() { command -v "$1" > /dev/null 2>&1; }
@@ -26,7 +27,7 @@ if [ "${1:-}" = --remove ]; then
         exit 1
     fi
     systemctl --user disable --quiet covo.service 2> /dev/null || true
-    rm -f "$bin/covo" "$bin/covod" "$desktop" "$icon" "$metainfo" "$unit"
+    rm -f "$bin/covo" "$bin/covod" "$desktop" "$icon" "$metainfo" "$unit" "$completion"
     rm -f "$doc/LICENSE" "$doc/THIRD_PARTY_NOTICES.txt"
     rmdir "$doc" 2> /dev/null || true
     refresh
@@ -53,6 +54,8 @@ done
 install -Dm644 "$id.svg" "$icon"
 install -Dm644 "$id.metainfo.xml" "$metainfo"
 install -m644 LICENSE "$doc/LICENSE"
+mkdir -p "$(dirname "$completion")"
+./covo completion bash > "$completion"
 [ ! -e THIRD_PARTY_NOTICES.txt ] || install -m644 THIRD_PARTY_NOTICES.txt "$doc/"
 mkdir -p "$(dirname "$desktop")" "$(dirname "$unit")"
 path=$(printf %s "$bin" | sed 's/[&|\\]/\\&/g')

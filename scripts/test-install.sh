@@ -88,6 +88,8 @@ if [ "$2" = deb ]; then
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends /release/covo_*.deb
     /usr/bin/covo --version
+    /usr/bin/covo project | grep -q home || fail "no projects"
+    [ -e /usr/share/bash-completion/completions/covo ] || fail "no completion"
     [ -e /usr/lib/systemd/user/covo.service ] || fail "no service"
     useradd -m someone
     starts /usr/bin/covo "runuser -u someone --"
@@ -125,6 +127,8 @@ nothing
 
 as sh /work/install.sh
 as "$home/.local/bin/covo" --version
+as "$home/.local/bin/covo" project | grep -q home || fail "no projects"
+[ -s "$home/.local/share/bash-completion/completions/covo" ] || fail "no completion"
 grep -qxF "Exec=\"$home/.local/bin/covo\"" "$home/.local/share/applications/io.github.twoojoo.Covo.desktop" || fail "wrong menu entry"
 grep -qxF "ExecStart=\"$home/.local/bin/covod\"" "$home/.config/systemd/user/covo.service" || fail "wrong service"
 starts "$home/.local/bin/covo" as
