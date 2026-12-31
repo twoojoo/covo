@@ -67,7 +67,7 @@ pub fn serve(listener: UnixListener, answer: impl Fn(Ask) -> Option<Answer> + Cl
 }
 
 const OUTDATED: &str = "Covo was updated, but its background service is still the previous version.\n\
-    Use Menu > Stop everything and quit, then open Covo again.";
+    Use Menu > Stop everything and quit, or \"covo quit\", then open Covo again.";
 
 pub fn ask(stream: UnixStream, ask: &Ask) -> io::Result<Answer> {
     (&stream).write_all(&proto::json(ask))?;
@@ -94,14 +94,25 @@ pub fn find_or_start() -> Result<UnixStream, String> {
     connect(&socket_path()).map_err(|e| format!("Covo's background service does not start: {e}"))
 }
 
-/// The daemon holds a lock for as long as it lives.
-fn is_running() -> bool {
-    use std::os::fd::AsRawFd;
-    let dir = proto::runtime_dir();
-    if !proto::socket_path().exists() {
-        return false;
+/// End every terminal and the daemon, whatever its version. The window must be closed already.
+pub fn shut_down() -> Result<(), String> {
+    let error = |e: io::Error| format!("Covo's background service does not answer: {e}");
+    let stream = UnixStream::connect(proto::socket_path()).map_err(error)?;
+    (&stream).write_all(&proto::json(&proto::Request::Shutdown)).map_err(error)?;
+    let start = Instant::now();
+    while is_running() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("Covo's background service is still running".into());
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    let Ok(lock) = fs::File::open(dir.join("daemon.lock")) else { return false };
+    Ok(())
+}
+
+/// The daemon holds a lock for as long as it lives.
+pub fn is_running() -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(lock) = fs::File::open(proto::runtime_dir().join("daemon.lock")) else { return false };
     unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
 }
 

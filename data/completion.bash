@@ -19,7 +19,7 @@ _covo() {
     case ${words[1]} in
         "$cur")
             if ((cword == 1)); then
-                list=$'cmd\nproject\nrun\n--help\n--new-tab\n--version'
+                list=$'cmd\nproject\nrun\nquit\n--help\n--new-tab\n--version'
                 _filedir -d
             fi
             ;;
@@ -40,6 +40,7 @@ _covo() {
                 list=$(covo --complete cmd 2> /dev/null)
             fi
             ;;
+        quit) list=$'--yes\n--help' ;;
         project | projects | proj) list=$'list\n--json\n--help' ;;
         run)
             local i

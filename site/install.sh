@@ -4,6 +4,9 @@
 #   curl -fsSL https://twoojoo.github.io/covo/install.sh | sh
 #   curl -fsSL https://twoojoo.github.io/covo/install.sh | sh -s -- --remove
 #
+# With "--remove --purge", projects, saved commands and history are deleted too. It asks
+# before stopping what is running and before deleting; --yes goes ahead without asking.
+#
 # It goes in ~/.local, without root. When Covo is already installed as a .deb,
 # that package is updated instead (sudo asks for the password).
 #
@@ -59,7 +62,7 @@ main() {
     chmod 755 "$tmp" # apt reads the package as another user
 
     if have dpkg-query && dpkg-query -W -f='${Status}' covo 2> /dev/null | grep -q "ok installed"; then
-        [ "${1:-}" != --remove ] || die "Covo is installed as a package: sudo apt remove covo"
+        [ $# = 0 ] || die "Covo is installed as a package. Remove it with: covo quit && sudo apt remove covo"
         fetch '_amd64\.deb'
         if [ "$(id -u)" = 0 ]; then apt-get install -y "$file"; else sudo apt-get install -y "$file"; fi
         echo "Close the Covo window and open it again to use this version."

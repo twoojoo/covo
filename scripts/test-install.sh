@@ -143,5 +143,33 @@ if as sh /tmp/broken/setup.sh; then fail "a broken version was installed"; fi
 [ "$before" = "$(sha256sum < "$home/.local/bin/covo")" ] || fail "the working version was replaced"
 
 as sh /work/install.sh > /dev/null
+as mkdir -p "$home/.config/covo" "$home/.local/share/covo"
+as touch "$home/.config/covo/mine" "$home/.local/share/covo/mine"
 as sh -c 'cat /work/install.sh | sh -s -- --remove'
+[ -e "$home/.config/covo/mine" ] && [ -e "$home/.local/share/covo/mine" ] || fail "data deleted without --purge"
 [ -z "$(find "$home/.local/bin" "$home/.local/share" "$home/.config/systemd" -type f -path '*ovo*' -not -path '*/share/covo/*')" ] || fail "files left"
+
+# With the window open and a command running.
+as sh /work/install.sh > /dev/null
+if as sh /work/install.sh --purge > /dev/null 2>&1; then fail "--purge without --remove"; fi
+cat > /tmp/purge.sh <<'PURGE'
+export XDG_RUNTIME_DIR=/tmp/run-purge GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+"$HOME/.local/bin/covo" > /tmp/purge.log 2>&1 &
+window=$!
+sleep 4
+"$HOME/.local/bin/covo" run --folder / -- sleep 4321
+sleep 2
+pgrep -x sleep -a | grep -q 4321 || { echo "nothing runs"; exit 1; }
+# No terminal to ask on.
+if setsid -w sh /work/install.sh --remove; then echo "did not ask"; exit 1; fi
+if setsid -w sh /work/install.sh --remove --purge; then echo "did not ask"; exit 1; fi
+kill -0 $window && pgrep -x covod > /dev/null || { echo "stopped without asking"; exit 1; }
+sh /work/install.sh --remove --purge --yes || exit 1
+sleep 1
+if kill -0 $window 2> /dev/null; then echo "window still open"; exit 1; fi
+if pgrep -x covod || pgrep -x sleep -a | grep 4321; then echo "still running"; exit 1; fi
+PURGE
+chmod 755 /tmp/purge.sh
+as xvfb-run -a dbus-run-session -- sh /tmp/purge.sh || { cat /tmp/purge.log; fail "purge"; }
+[ -z "$(find "$home/.config" "$home/.local" -path '*ovo*')" ] || fail "purge left files"

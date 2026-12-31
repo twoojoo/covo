@@ -105,6 +105,7 @@ covo run -- npm run build        # run something in Covo: it goes on without thi
 covo cmd                         # saved commands, with their state
 covo cmd start port-forward-db   # also stop, restart, logs
 covo project                     # projects
+covo quit                        # stop everything and close the window; asks first
 ```
 
 - Commands and projects go by name or by slug, its short form without spaces: "Port forward DB"
@@ -128,13 +129,17 @@ curl -fsSL https://twoojoo.github.io/covo/install.sh | sh
 ```
 
 It goes in `~/.local`, without root, and updating it does not close your terminals. To
-uninstall, use **Menu > Stop everything and quit**, then:
+uninstall:
 
 ```sh
 curl -fsSL https://twoojoo.github.io/covo/install.sh | sh -s -- --remove
 ```
 
-There is also a `.deb` in [Releases](https://github.com/twoojoo/covo/releases/latest).
+It asks before stopping what is still running, and keeps your projects, saved commands and
+history. `--remove --purge` deletes them too, after asking.
+
+There is also a `.deb` in [Releases](https://github.com/twoojoo/covo/releases/latest): to
+remove it, `covo quit && sudo apt remove covo`.
 
 ### From source
 

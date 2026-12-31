@@ -1,8 +1,9 @@
 #!/bin/sh
-# Build and install for the current user only. "./install.sh --remove" undoes it.
+# Build and install for the current user only. "./install.sh --remove" undoes it,
+# and with --purge it also deletes projects, saved commands and history.
 set -eu
 cd "$(dirname "$0")"
-[ "${1:-}" != --remove ] || exec sh packaging/setup.sh --remove
+[ $# = 0 ] || exec sh packaging/setup.sh "$@"
 ./build.sh build --release
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT

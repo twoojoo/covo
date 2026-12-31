@@ -1,13 +1,16 @@
 //! What `covo` does from a terminal, besides opening the window.
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
 use serde_json::json;
 
+use crate::APP_ID;
 use crate::ask::{self, Answer, Ask};
 use crate::diary;
 use crate::proto::{State, Status, TabInfo};
@@ -28,6 +31,7 @@ Usage:
   covo cmd restart <name>    Stop it and start it again
   covo cmd logs <name>       Print its output, or that of its last run
   covo project               List projects
+  covo quit                  Stop everything and close the window
   covo --version
 
 \"covo run --help\", \"covo cmd --help\" and \"covo project --help\" tell more.
@@ -77,6 +81,19 @@ Usage:
   covo project [list] [--json]
 ";
 
+const QUIT_HELP: &str = "\
+Stop every terminal and command, then close the window and the background service: the same
+as Menu > Stop everything and quit. It asks first if something is running.
+
+Usage:
+  covo quit [--yes]
+
+Options:
+  -y, --yes    Do not ask. Needed where there is no terminal to answer from
+
+Scheduled commands, and those kept alive, start again once you open Covo or log in.
+";
+
 const COMPLETION: &str = include_str!("../data/completion.bash");
 
 /// Printed to the user as it is, with the exit code.
@@ -109,6 +126,7 @@ pub fn run(args: Vec<OsString>) -> Option<u8> {
         Some("cmd" | "command" | "commands") => cmd(rest),
         Some("project" | "projects" | "proj") => projects(rest),
         Some("run") => run_command(rest),
+        Some("quit") => quit(rest),
         Some("completion") => match rest.next().as_deref() {
             Some("bash") => print(COMPLETION),
             _ => usage("Only for bash: covo completion bash"),
@@ -161,6 +179,7 @@ impl Args {
 struct Options {
     help: bool,
     json: bool,
+    yes: bool,
     id: Option<u64>,
     project: Option<String>,
     project_id: Option<u64>,
@@ -182,6 +201,7 @@ impl Options {
                 options.words.push(arg);
                 continue;
             }
+            let arg = if arg == "-y" { "--yes".to_owned() } else { arg };
             let (name, inline) = match arg.split_once('=') {
                 Some((name, value)) => (name, Some(value.to_owned())),
                 None => (arg.as_str(), None),
@@ -195,6 +215,10 @@ impl Options {
             }
             if name == "--json" {
                 options.json = true;
+                continue;
+            }
+            if name == "--yes" {
+                options.yes = true;
                 continue;
             }
             let Some(value) = inline.or_else(|| args.next()) else {
@@ -674,6 +698,96 @@ fn command_line(words: &[String]) -> String {
     }
 }
 
+// ---- covo quit -------------------------------------------------------------
+
+fn quit(args: Args) -> Outcome {
+    let options = Options::parse(args, &["--yes"], false)?;
+    if options.help {
+        return print(QUIT_HELP);
+    }
+    if !options.words.is_empty() {
+        return usage("quit stops everything. For one command: covo cmd stop <name>");
+    }
+    if !ask::is_running() {
+        close_window()?;
+        return print("Covo is not running\n");
+    }
+    if !options.yes
+        && let Some(question) = question(state().ok().as_ref())
+        && !confirm(&question)?
+    {
+        return fail("Nothing was stopped");
+    }
+    // First: a window that loses the service starts it again.
+    close_window()?;
+    ask::shut_down()?;
+    print("Covo stopped\n")
+}
+
+/// What to ask before stopping everything, if anything would be lost. No state means that
+/// the service is too old to tell.
+fn question(state: Option<&State>) -> Option<String> {
+    let mut text = String::new();
+    match state {
+        None => text.push_str("The background service is a previous version: what is running is not known.\n"),
+        Some(state) => {
+            let active = |t: &&TabInfo| !matches!(Health::of(t), Health::Idle | Health::Failed);
+            let lines: Vec<_> =
+                state.tabs.iter().filter(active).map(|t| format!("  {}\n", short(&t.name))).collect();
+            if !lines.is_empty() {
+                text = format!("Still running:\n{}", lines.concat());
+            }
+            if !state.next.is_empty() {
+                text.push_str(
+                    "Scheduled commands will not start until you open Covo or log in again.\n",
+                );
+            }
+        }
+    }
+    (!text.is_empty()).then(|| text + "Stop everything and quit Covo? [y/N] ")
+}
+
+/// Asks on the terminal itself, as the standard input may be a script being run.
+fn confirm(question: &str) -> Result<bool, Failure> {
+    let Ok(mut terminal) = File::options().read(true).write(true).open("/dev/tty") else {
+        return usage("There is no terminal to ask for confirmation. To go ahead: covo quit --yes");
+    };
+    let mut answer = String::new();
+    terminal
+        .write_all(question.as_bytes())
+        .and_then(|()| BufReader::new(&terminal).read_line(&mut answer))
+        .map_err(|e| format!("Cannot ask for confirmation: {e}"))?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn close_window() -> Outcome {
+    let call = |to: &str, path: &str, rest: &[&str]| {
+        let mut gdbus = Process::new("gdbus");
+        gdbus.args(["call", "--session", "--dest", to, "--object-path", path, "--method"]);
+        let output = gdbus.args(rest).stdin(Stdio::null()).output();
+        output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    };
+    // Without a desktop there is no answer, and no window.
+    let is_open = || {
+        let bus = "org.freedesktop.DBus";
+        call(bus, "/org/freedesktop/DBus", &["org.freedesktop.DBus.NameHasOwner", APP_ID])
+            .contains("true")
+    };
+    if !is_open() {
+        return Ok(());
+    }
+    let path = format!("/{}", APP_ID.replace('.', "/"));
+    call(APP_ID, &path, &["org.gtk.Actions.Activate", "quit", "[]", "{}"]);
+    let start = Instant::now();
+    while is_open() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return fail("The window does not close, so nothing was stopped");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 // ---- Completion ------------------------------------------------------------
 
 /// Names for the shell to choose from, one per line. From the file, to be quick and
@@ -759,6 +873,33 @@ mod tests {
         assert!(error(run(&["--project"])).contains("needs a value"));
         let list = Options::parse(args(&["start", "a", "--id", "x"]), &["--id"], false);
         assert!(error(list).contains("needs a number"));
+    }
+
+    #[test]
+    fn asks_before_quitting() {
+        let tab = |name: &str, status| TabInfo {
+            id: 1,
+            name: name.into(),
+            custom_name: None,
+            status,
+            folder: None,
+            command: None,
+            can_restart: false,
+            saved: None,
+            stops: 0,
+            hidden: false,
+            project: None,
+            asking: None,
+        };
+        let mut state = State { tabs: vec![tab("bash", Status::Idle)], ..Default::default() };
+        assert_eq!(question(Some(&state)), None);
+        state.tabs.push(tab("dev\x1b server", Status::Running));
+        let text = question(Some(&state)).unwrap();
+        assert!(text.contains("  dev  server\n") && !text.contains("bash"), "{text}");
+        state.tabs.clear();
+        state.next.push((1, 0));
+        assert!(question(Some(&state)).unwrap().contains("Scheduled"));
+        assert!(question(None).unwrap().contains("previous version"));
     }
 
     #[test]
