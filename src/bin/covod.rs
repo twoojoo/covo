@@ -11,6 +11,9 @@ use covo_core::saved::{Saved, data_dir};
 use covo_core::{daemon, proto, session};
 
 fn main() -> ExitCode {
+    if covo_core::print_version("covod") {
+        return ExitCode::SUCCESS;
+    }
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

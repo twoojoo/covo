@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="data/dev.covo.Covo.svg" width="48" align="absmiddle" alt=""> Covo</h1>
+<h1><img src="data/io.github.twoojoo.Covo.svg" width="48" align="absmiddle" alt=""> Covo</h1>
 
 **All your terminals in one place.**<br>
 See what is running, what failed and what is waiting for you.<br>
@@ -99,13 +99,34 @@ needed: handy as a GNOME shortcut (Settings > Keyboard).
 
 ## Installation
 
+For GNOME 48 or later on x86_64: Debian 13, Ubuntu 25.04, Fedora 42 and newer. One command
+installs the latest release, and updates it when run again:
+
 ```sh
-./install.sh            # for the current user only, without root
+curl -fsSL https://twoojoo.github.io/covo/install.sh | sh
+```
+
+It goes in `~/.local`, without root, and updating it does not close your terminals. To
+uninstall, use **Menu > Stop everything and quit**, then:
+
+```sh
+curl -fsSL https://twoojoo.github.io/covo/install.sh | sh -s -- --remove
+```
+
+There is also a `.deb` in [Releases](https://github.com/twoojoo/covo/releases/latest).
+
+### From source
+
+```sh
+./install.sh            # builds, then installs for the current user
 ./install.sh --remove   # uninstall
 ```
 
 `./build.sh` builds; `./build.sh test` runs the tests. If the GTK development files are
-missing they are downloaded into `.sysroot/`, without touching the system.
+missing they are downloaded into `.sysroot/`, without touching the system (Debian and Ubuntu).
+
+For a release: `scripts/package.sh` builds the packages in a container, `scripts/test-install.sh`
+tries them on clean systems and `scripts/key.sh` signs them.
 
 ## How it works
 

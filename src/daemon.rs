@@ -1239,9 +1239,9 @@ fn notify_desktop(title: &str, body: &str) {
     let child = Process::new("gdbus")
         .args(["call", "--session", "--dest", "org.freedesktop.Notifications"])
         .args(["--object-path", "/org/freedesktop/Notifications"])
-        .args(["--method", "org.freedesktop.Notifications.Notify", "Covo", "0", "dev.covo.Covo"])
+        .args(["--method", "org.freedesktop.Notifications.Notify", "Covo", "0", crate::APP_ID])
         .args([&quote(title), &quote(&body), "[]"])
-        .args(["{\"desktop-entry\": <\"dev.covo.Covo\">}", "--", "-1"])
+        .args([&format!("{{\"desktop-entry\": <\"{}\">}}", crate::APP_ID), "--", "-1"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn();

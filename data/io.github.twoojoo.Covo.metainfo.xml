@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.twoojoo.Covo</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Covo</name>
+  <summary>All your terminals in one place</summary>
+  <developer id="io.github.twoojoo">
+    <name>twoojoo</name>
+  </developer>
+  <description>
+    <p>
+      Covo keeps your terminals and the commands you use every day in one
+      window, grouped by project. See what is running, what failed and what is
+      waiting for you. Close the window: everything goes on.
+    </p>
+    <ul>
+      <li>Terminals keep running in the background until you log out</li>
+      <li>Saved commands start with a click, at login or at a set time</li>
+      <li>Commands kept alive start again if they stop</li>
+      <li>A notification when a command fails or asks you something</li>
+      <li>A searchable history of commands and their output</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.twoojoo.Covo.desktop</launchable>
+  <icon type="stock">io.github.twoojoo.Covo</icon>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/twoojoo/covo/main/docs/screenshot.png</image>
+      <caption>The terminals and the saved commands of a project</caption>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/twoojoo/covo</url>
+  <url type="bugtracker">https://github.com/twoojoo/covo/issues</url>
+  <url type="vcs-browser">https://github.com/twoojoo/covo</url>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <provides>
+    <binary>covo</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">560</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-31">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -6,7 +6,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=@BIN@
+ExecStart="@BIN@"
 # If the kernel kills one program for lack of memory, spare all the others.
 OOMPolicy=continue
 # Shells ignore SIGTERM.

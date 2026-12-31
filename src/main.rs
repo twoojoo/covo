@@ -7,11 +7,13 @@ mod view;
 mod window;
 
 use adw::prelude::*;
+use covo_core::APP_ID;
 use gtk::{gio, glib};
 
-pub const APP_ID: &str = "dev.covo.Covo";
-
 fn main() -> glib::ExitCode {
+    if covo_core::print_version("covo") {
+        return glib::ExitCode::SUCCESS;
+    }
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
