@@ -2,9 +2,9 @@
 
 <h1><img src="data/io.github.twoojoo.Covo.svg" width="48" align="absmiddle" alt=""> Covo</h1>
 
-**All your terminals in one place.**<br>
-See what is running, what failed and what is waiting for you.<br>
-Close the window: everything goes on.
+**Your commands, kept running.**<br>
+Terminals, services and scheduled jobs in one GNOME window, with the history of what they did.<br>
+Close it and everything goes on, until you log out. No tmux, no systemd units to write.
 
 ![GNOME 48+](https://img.shields.io/badge/GNOME-48%2B-4a86cf?logo=gnome&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-GTK4_%2B_libadwaita-b7410e?logo=rust&logoColor=white)
@@ -12,7 +12,7 @@ Close the window: everything goes on.
 
 [Features](#features) · [Installation](#installation) · [How it works](#how-it-works) · [Limits](#limits)
 
-<img src="docs/screenshot.png" width="900" alt="Covo showing a project: its terminals, one of them waiting for an answer, and its saved commands below, one with the time of its next run. A red dot tells of a failure in another project.">
+<img src="docs/screenshot.png" width="900" alt="Covo showing a project: two terminals side by side, others in the sidebar with their state, one that finished and one waiting for an answer, and the saved commands below, one with the time of its next run. A red dot tells of a failure in another project.">
 
 </div>
 
@@ -20,32 +20,9 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 
 ## Features
 
-- **+** opens a terminal. The sidebar lists them with their state: green running,
-  blue waiting for you, hollow idle, red failed.
-- **⟳** runs again the command that names the terminal, **■** stops it (press again to
-  insist: SIGINT, SIGTERM, SIGKILL).
-- The window is only a view: closing it does not touch the terminals, which live in a
-  background service. Reopen it to find everything there, further along. They stop with
-  **Menu > Stop everything and quit**, at logout or at shutdown.
-- **Projects** group terminals and commands: the sidebar shows one at a time, chosen from the
-  selector at the top. **☆** makes one from the current terminal's folder; what is in no
-  project goes under **Other**. New terminals open in the
-  folder of the project in view. At first there is only **Home**, for the home folder.
-- In the selector each project has the number of its terminals and a dot for the worst state
-  inside, with the name of what failed. While something is wrong in another project the
-  selector itself has a dot: red until that command works or is closed.
-- Drag terminals, commands and projects to reorder them. To move a terminal or a command to
-  another project, right click it or drop it on the selector. Deleting a project keeps its
-  terminals and commands.
-- **Find** (`Ctrl+Shift+F`) looks for text in the current terminal, history included. Case
-  matters only if you type capitals.
-- `Ctrl+click` opens links: web and mail addresses only.
-- **Go to** (`Ctrl+K`) reaches any terminal, command or project with a few letters.
-- Terminals you never typed in close after 1 minute. Change it in **Menu > Close unused
-  terminals**, or set any number of seconds as `close_unused_secs` in `saved.json`.
-  Renamed terminals and saved commands are left alone.
-- Double click a terminal to rename it; an empty name restores the automatic one.
-- **Commands**, at the bottom: saved ones start with a click in a terminal of their own,
+### Commands
+
+- **Saved commands**, at the bottom of the sidebar, start with a click in a terminal of their own,
   which closes when the command ends. If the command is already running, the click shows
   it. **+** suggests the current terminal's command; the pencil edits or deletes.
 - **Keep alive**, in the command's dialog: if it stops, Covo starts it again after 1 second,
@@ -62,23 +39,62 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
   everything and quit** nothing starts until you open Covo or log in again.
 - **Notify when done**, in the command's dialog: a notification tells when it ends well and how
   long it took. Not for commands kept alive, nor when you stop them yourself.
-- **Waiting for you**: a blue dot and a notification tell when a running command stops to ask
-  something: a password, `[y/N]`, any question. Covo looks at how the program uses the
-  terminal, not at which program it is, so an unusual question over `ssh` may go unnoticed.
-  Full screen programs and agents must ask for attention themselves, with the terminal bell
-  or an OSC 9 / OSC 777 message. Claude Code does with `"preferredNotifChannel":
-  "terminal_bell"` in `~/.claude/settings.json`.
 - **History** (`Ctrl+Shift+H`) has the commands you ran and their output, once they end: search
   both, copy them, put a command back at the prompt of a new terminal, or delete it. Right
   click a saved command for its runs only. It goes back 30 days and up to 500 MB, with the
   last 1 MB or 10,000 lines of each output; change it or turn it off in **Menu > Keep
   history**. It is in `~/.local/share/covo/diary`, readable only by you, but **output may
   contain secrets**: start a command with a space and neither it nor its output is recorded.
-  With shells other than bash only saved commands are.
-- Projects, commands and settings are kept in `~/.config/covo/saved.json`. Folders saved with
-  earlier versions become projects; the file as it was stays in `saved.json.before-projects`.
+  With shells other than bash, zsh and fish only saved commands are.
+
+### Terminals
+
+- The window is only a view: closing it does not touch the terminals, which live in a
+  background service. Reopen it to find everything there, further along. They stop with
+  **Menu > Stop everything and quit**, at logout or at shutdown.
+- **+** opens a terminal. The sidebar lists them with their state: green running,
+  blue waiting for you, green ring finished, hollow idle, red failed.
+- **⟳** runs again the command that names the terminal, **■** stops it (press again to
+  insist: SIGINT, SIGTERM, SIGKILL).
+- **Two terminals side by side**: `Ctrl+Shift+D` opens another on the right, `Ctrl+Shift+E`
+  below. The same keys go back to one, and the other terminal goes on. To put side by side
+  two that are open, right click one > **Open beside**. Each project keeps its own split
+  while the window is open.
+- **Waiting for you**: a blue dot and a notification tell when a running command stops to ask
+  something: a password, `[y/N]`, any question. Covo looks at how the program uses the
+  terminal, not at which program it is, so an unusual question over `ssh` may go unnoticed.
+- **Agents** and other programs can tell by themselves how they are doing, with
+  [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): Covo shows when they
+  need you and when they have finished, with a green ring and a notification until you look.
+  Claude Code does from version 2.1.295, with nothing to set up. The terminal bell and OSC 9 /
+  OSC 777 messages work too.
 - A notification tells you when a command fails, unless you are looking at its terminal. Saved
   commands always tell.
+- **Find** (`Ctrl+Shift+F`) looks for text in the current terminal, history included. Case
+  matters only if you type capitals.
+- `Ctrl+click` opens links: web and mail addresses only.
+- **Go to** (`Ctrl+K`) reaches any terminal, command or project with a few letters.
+- Terminals you never typed in close after 1 minute. Change it in **Menu > Close unused
+  terminals**, or set any number of seconds as `close_unused_secs` in `saved.json`.
+  Renamed terminals and saved commands are left alone.
+- Double click a terminal to rename it; an empty name restores the automatic one.
+
+### Projects
+
+- **Projects** group terminals and commands: the sidebar shows one at a time, chosen from the
+  selector at the top. **☆** makes one from the current terminal's folder; what is in no
+  project goes under **Other**. New terminals open in the
+  folder of the project in view. At first there is only **Home**, for the home folder.
+- In the selector each project has the number of its terminals and a dot for the worst state
+  inside, with the name of what failed. While something is wrong in another project the
+  selector itself has a dot: red until that command works or is closed.
+- Drag terminals, commands and projects to reorder them. To move a terminal or a command to
+  another project, right click it or drop it on the selector. Deleting a project keeps its
+  terminals and commands.
+- Projects, commands and settings are kept in `~/.config/covo/saved.json`. Folders saved with
+  earlier versions become projects; the file as it was stays in `saved.json.before-projects`.
+
+### Keys
 
 | Keys | Action |
 |---|---|
@@ -86,6 +102,8 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Previous / next |
 | `Alt+1` … `Alt+9` | Go to a project, in the order of the selector |
 | `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` | Previous / next project |
+| `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down, or back to one |
+| `Ctrl+Shift+O` | Go to the other terminal in view |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Ctrl+Shift+F` | Find; then `Enter` / `Shift+Enter` for older / newer, `Esc` to close |
 | `Ctrl+Shift+H` | History of commands and their output |
@@ -148,7 +166,8 @@ remove it, `covo quit && sudo apt remove covo`.
 ./install.sh --remove   # uninstall
 ```
 
-`./build.sh` builds; `./build.sh test` runs the tests. If the GTK development files are
+`./build.sh` builds; `./build.sh test` runs the tests, and `scripts/test-shells.sh` does in a
+container with every shell. If the GTK development files are
 missing they are downloaded into `.sysroot/`, without touching the system (Debian and Ubuntu).
 
 For a release: `scripts/package.sh` builds the packages in a container, `scripts/test-install.sh`
@@ -169,8 +188,9 @@ tries them on clean systems and `scripts/key.sh` signs them.
 
 ## Limits
 
-- Names, exit codes and running again work with bash (`data/hook.bash`, loaded after
-  `~/.bashrc`). With other shells Covo only sees whether something is running.
+- Names, exit codes, running again and history work with bash, zsh and fish, whose hooks are
+  in `data/`. With other shells Covo only sees whether something is running.
+- Everything stops at logout: for what must run without you logged in, use systemd.
 - `Ctrl+K` does not reach the shell, where it would delete to the end of the line. With
   projects, neither does `Alt` with a digit, which would repeat the next key.
 - Commands with a leading space, hidden from the history, do not name the terminal.

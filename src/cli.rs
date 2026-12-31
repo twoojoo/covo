@@ -18,7 +18,7 @@ use crate::saved::{Command, Project, Saved, data_dir, expand, project_of, shorte
 use crate::schedule;
 
 const HELP: &str = "\
-All your terminals in one place.
+Your commands, kept running.
 
 Usage:
   covo                       Open the window

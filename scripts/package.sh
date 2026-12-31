@@ -48,9 +48,10 @@ Recommends: systemd
 Section: x11
 Priority: optional
 Homepage: https://github.com/twoojoo/covo
-Description: All your terminals in one place
- A native terminal manager for GNOME. Terminals and saved commands are grouped
- by project and keep running in the background when the window is closed.
+Description: Your commands, kept running
+ A native GNOME app for terminals, services and scheduled jobs. They are grouped
+ by project, keep running when the window is closed and leave a history of what
+ they did.
 CONTROL
 dpkg-deb --root-owner-group --build "$root" "dist/covo_${version}_amd64.deb" > /dev/null
 tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"

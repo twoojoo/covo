@@ -4,22 +4,22 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Covo</name>
-  <summary>All your terminals in one place</summary>
+  <summary>Your commands, kept running</summary>
   <developer id="io.github.twoojoo">
     <name>twoojoo</name>
   </developer>
   <description>
     <p>
-      Covo keeps your terminals and the commands you use every day in one
-      window, grouped by project. See what is running, what failed and what is
-      waiting for you. Close the window: everything goes on.
+      Covo keeps terminals, services and scheduled jobs in one window, grouped by
+      project. See what is running, what failed and what is waiting for you.
+      Close the window: everything goes on, until you log out.
     </p>
     <ul>
-      <li>Terminals keep running in the background until you log out</li>
       <li>Saved commands start with a click, at login or at a set time</li>
       <li>Commands kept alive start again if they stop</li>
-      <li>A notification when a command fails or asks you something</li>
       <li>A searchable history of commands and their output</li>
+      <li>A notification when a command fails, finishes or asks you something</li>
+      <li>Two terminals side by side</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.twoojoo.Covo.desktop</launchable>
@@ -27,7 +27,7 @@
   <screenshots>
     <screenshot type="default">
       <image>https://raw.githubusercontent.com/twoojoo/covo/main/docs/screenshot.png</image>
-      <caption>The terminals and the saved commands of a project</caption>
+      <caption>Two terminals side by side and the saved commands of a project</caption>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/twoojoo/covo</url>
@@ -49,6 +49,15 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2026-12-31">
+      <description>
+        <ul>
+          <li>Names, exit codes, running again and history with zsh and fish too</li>
+          <li>Two terminals side by side, with Ctrl+Shift+D and Ctrl+Shift+E</li>
+          <li>Programs such as Claude Code tell when they need you and when they have finished</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-31">
       <description>
         <p>Covo from the command line:</p>

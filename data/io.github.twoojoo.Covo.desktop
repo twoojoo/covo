@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Covo
-Comment=All your terminals in one place
+Comment=Your commands, kept running
 Exec="@BIN@"
 Icon=io.github.twoojoo.Covo
 Terminal=false
