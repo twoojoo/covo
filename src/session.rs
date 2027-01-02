@@ -567,6 +567,11 @@ impl Session {
         self.screen.lock().unwrap()
     }
 
+    /// To read it from another thread.
+    pub fn shared_screen(&self) -> Arc<Mutex<Screen>> {
+        self.screen.clone()
+    }
+
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         match &self.input {
             Some(input) => {

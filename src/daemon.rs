@@ -9,7 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +21,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::ask::{self, Answer, Ask};
 use crate::colors::Palette;
-use crate::proto::{self, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State, Status};
+use crate::find;
+use crate::proto::{
+    self, Found, FoundLine, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State,
+    Status,
+};
 use crate::diary::{self, Capture, Entry, FrozenCapture};
 use crate::handover::{self, Blobs};
 use crate::reopen::{self, Terminal};
@@ -65,6 +69,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(15);
 
 /// How long a closed terminal can come back, if the window never says it is over.
 const DISCARD_LIMIT: Duration = Duration::from_secs(60);
+/// Lines shown of each terminal that has the text looked for.
+const FOUND_LINES: usize = 5;
 
 enum Message {
     Connected(UnixStream),
@@ -406,6 +412,8 @@ struct Daemon {
     checked: i64,
     settled: i64,
     client: Option<Arc<Client>>,
+    /// The last search asked for: the others are of no use any more.
+    searching: Arc<AtomicU64>,
     /// What the window knows, to send only changes.
     sent: Option<State>,
     /// Sent after the state, which must include the terminal.
@@ -544,6 +552,7 @@ impl Daemon {
             checked: schedule::now(),
             settled: schedule::now() + SETTLE,
             client: None,
+            searching: Arc::default(),
             sent: None,
             select: None,
             dark: false,
@@ -1104,6 +1113,7 @@ impl Daemon {
                 None => self.problem("It had already ended".into()),
             },
             Request::CopyOutput { id } => self.copy_output(id),
+            Request::Search { turn, query } => self.search(turn, query),
             Request::Hide { id } => {
                 if let Some(tab) = self.tab(id) {
                     tab.hidden = true;
@@ -1285,6 +1295,37 @@ impl Daemon {
             None => "No command has run here yet",
         };
         self.problem(problem.into());
+    }
+
+    /// Away from here, as there may be a lot to read and typing must not wait for it.
+    fn search(&self, turn: u64, query: String) {
+        let Some(client) = self.client.clone() else { return };
+        self.searching.store(turn, Ordering::Relaxed);
+        let latest = self.searching.clone();
+        let tabs = self.tabs.iter().filter(|t| t.discarded.is_none());
+        let screens: Vec<_> = tabs.map(|t| (t.id, t.session.shared_screen())).collect();
+        thread::spawn(move || {
+            let mut tabs = Vec::new();
+            if let Some(mut regex) = find::text(&query) {
+                for (id, screen) in screens {
+                    // The user went on typing.
+                    if latest.load(Ordering::Relaxed) != turn {
+                        return;
+                    }
+                    let term = &screen.lock().unwrap().term;
+                    let found = find::lines(term, &mut regex);
+                    if found.is_empty() {
+                        continue;
+                    }
+                    let lines = found.iter().take(FOUND_LINES).map(|m| {
+                        let (text, at) = find::excerpt(term, m);
+                        FoundLine { text, from: at.start, to: at.end }
+                    });
+                    tabs.push(Found { id, count: found.len(), lines: lines.collect() });
+                }
+            }
+            client.push(proto::json(&Reply::Found { turn, tabs }));
+        });
     }
 
     /// Commands that start and stop along with a project: id and name.

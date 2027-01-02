@@ -85,7 +85,9 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 - A notification tells you when a command fails, unless you are looking at its terminal. Saved
   commands always tell.
 - **Find** (`Ctrl+Shift+F`) looks for text in the current terminal, history included. Case
-  matters only if you type capitals.
+  matters only if you type capitals. Press it again, or **All terminals**, to look in all of
+  them, in every project, also those out of sight: each shows the newest 5 lines that have the
+  text, and choosing one goes there. What ran in closed terminals is in the history.
 - `Ctrl+click` opens links, and the files that programs name: `src/main.rs:42` opens at that
   line in VS Code, Cursor, Zed, Sublime Text, Kate and a few others, from the beginning in the rest.
   It is the app that the system uses for that kind of text. `Ctrl+Shift+click` shows the file in its folder instead.
@@ -130,6 +132,7 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 | `Ctrl+Shift+O` | Go to the other terminal in view |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `Ctrl+Shift+F` | Find; then `Enter` / `Shift+Enter` for older / newer, `Esc` to close |
+| `Ctrl+Shift+F` twice | Find in all terminals |
 | `Ctrl+Shift+H` | History of commands and their output |
 | `Ctrl+K` | Go to a terminal, command or project |
 | `Ctrl+Shift+L` | Copy the output of the last command |

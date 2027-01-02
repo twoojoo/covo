@@ -36,3 +36,5 @@ button.day { padding: 4px 0; min-width: 0; font-weight: normal; }
 button.day:checked { background: @accent_bg_color; color: @accent_fg_color; }
 .terminal-row .port { min-height: 20px; padding: 0 6px; margin: 0 -4px; font-weight: normal; opacity: 0.55; }
 .terminal-row .port:hover, .terminal-row .port:focus-visible { opacity: 1; }
+.found-heading { padding: 10px 8px 4px 8px; }
+.found-line { padding: 3px 2px; font-size: 0.9em; }

@@ -8,6 +8,7 @@ pub mod cron;
 pub mod daemon;
 pub mod diary;
 pub mod dump;
+pub mod find;
 pub mod handover;
 pub mod ports;
 pub mod proto;

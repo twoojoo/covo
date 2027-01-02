@@ -9,16 +9,17 @@ use adw::subclass::prelude::*;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::TermMode;
+use alacritty_terminal::event::EventListener;
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::search::RegexSearch;
+use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 use gtk::{gdk, gio, glib, graphene, pango};
 
 use covo_core::colors::Palette;
+use covo_core::find::{self, Link};
 use covo_core::session::paste;
 
-use crate::find::{self, Link};
 use crate::keys;
 use crate::open;
 use crate::remote::Remote;
@@ -263,6 +264,27 @@ impl TermView {
         self.find_from(true, if older { Direction::Left } else { Direction::Right })
     }
 
+    /// Go to a line found in every terminal: the first like it from the `nth` with the text,
+    /// counting from the newest. More may have come since.
+    pub fn find_line(&self, query: &str, nth: usize, line: &str) -> bool {
+        let Some(mut regex) = find::text(query) else { return false };
+        let session = self.session();
+        let mut term = session.term.lock();
+        let found = find::lines(&term, &mut regex);
+        let Some(found) = found.iter().skip(nth).find(|m| find::excerpt(&term, m).0 == line) else {
+            return false;
+        };
+        select(&mut term, found);
+        drop(term);
+        self.imp().search.replace(Some((query.to_owned(), regex)));
+        self.refresh();
+        true
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.session().term.lock().selection.is_some()
+    }
+
     /// `skip` leaves out the match in turn. Past either end, start again from the other.
     fn find_from(&self, skip: bool, direction: Direction) -> bool {
         let session = self.session();
@@ -281,19 +303,9 @@ impl TermView {
         };
         let side = if direction == Direction::Left { Side::Left } else { Side::Right };
         let found = term.search_next(regex, origin, direction, side, None);
-        term.selection = found.as_ref().map(|found| {
-            let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
-            selection.update(*found.end(), Side::Right);
-            selection
-        });
-        if let Some(found) = &found {
-            let line = found.start().line.0;
-            let offset = term.grid().display_offset() as i32;
-            let lines = term.screen_lines() as i32;
-            // With some context around when it must scroll.
-            if !(0..lines).contains(&(line + offset)) {
-                term.scroll_display(Scroll::Delta(lines / 2 - line - offset));
-            }
+        match &found {
+            Some(found) => select(&mut term, found),
+            None => term.selection = None,
         }
         drop(term);
         drop(search);
@@ -1124,6 +1136,20 @@ impl TermView {
             width as i32,
             m.height as i32,
         ));
+    }
+}
+
+/// Select a match and bring it into view.
+fn select<T: EventListener>(term: &mut Term<T>, found: &Match) {
+    let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
+    selection.update(*found.end(), Side::Right);
+    term.selection = Some(selection);
+    let line = found.start().line.0;
+    let offset = term.grid().display_offset() as i32;
+    let lines = term.screen_lines() as i32;
+    // With some context around when it must scroll.
+    if !(0..lines).contains(&(line + offset)) {
+        term.scroll_display(Scroll::Delta(lines / 2 - line - offset));
     }
 }
 

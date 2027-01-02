@@ -132,7 +132,17 @@ pub fn present(
             dialog.close();
         }
     ));
-    // The arrows move in the list while typing goes on.
+    arrows(&entry, &list, &scroller);
+
+    dialog.connect_closed(move |_| closed());
+    dialog.present(Some(window));
+    dialog.set_focus(Some(&entry));
+    // Not selected, to go on typing.
+    entry.set_position(-1);
+}
+
+/// Move in the list with the arrows while typing goes on, and choose with Enter.
+pub fn arrows(entry: &gtk::SearchEntry, list: &gtk::ListBox, scroller: &gtk::ScrolledWindow) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(glib::clone!(
@@ -166,12 +176,6 @@ pub fn present(
         }
     ));
     entry.add_controller(keys);
-
-    dialog.connect_closed(move |_| closed());
-    dialog.present(Some(window));
-    dialog.set_focus(Some(&entry));
-    // Not selected, to go on typing.
-    entry.set_position(-1);
 }
 
 /// Items with all the words, those with the words in the name first.

@@ -19,8 +19,8 @@ pub const PROTOCOL: u32 = 1;
 /// 4 added `Command::notify`, 5 `TabInfo::asking`,
 /// 6 `Command::schedule`, 7 `Schedule::Cron`, 8 the diary, 9 `TabInfo::outcome`,
 /// 10 `Command::with_project` and `TabInfo::ports`, 11 updating in place and `State::reopen`,
-/// 12 undoing a close and copying the last output.
-pub const REVISION: u32 = 12;
+/// 12 undoing a close and copying the last output, 13 looking in every terminal.
+pub const REVISION: u32 = 13;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -145,6 +145,8 @@ pub enum Request {
     Recover { id: u64 },
     /// What the last command printed, or the running one so far.
     CopyOutput { id: u64 },
+    /// Look for a text in every terminal. `turn` comes back with the answer. Since revision 13.
+    Search { turn: u64, query: String },
     Hide { id: u64 },
     Stop { id: u64 },
     Restart { id: u64 },
@@ -203,10 +205,30 @@ pub enum Reply {
     Notice { title: String, body: String, tab: Option<u64> },
     /// What `CopyOutput` asked for. With `cut`, the beginning is missing.
     Output { text: String, cut: bool },
+    /// The terminals that have what `Search` asked for.
+    Found { turn: u64, tabs: Vec<Found> },
     /// About to become another version: connect again.
     Updating,
     /// A request could not be carried out.
     Problem { text: String },
+}
+
+/// Where a terminal has the text looked for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Found {
+    pub id: u64,
+    /// Lines that have it.
+    pub count: usize,
+    /// The newest of them, last printed first.
+    pub lines: Vec<FoundLine>,
+}
+
+/// A line, and the bytes of it that match.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FoundLine {
+    pub text: String,
+    pub from: usize,
+    pub to: usize,
 }
 
 /// Size of a terminal, for the engine.

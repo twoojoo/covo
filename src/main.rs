@@ -1,4 +1,3 @@
-mod find;
 mod keys;
 mod open;
 mod remote;

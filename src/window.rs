@@ -23,6 +23,7 @@ use automatic::Automatic;
 use panes::{Panes, Shown};
 
 mod automatic;
+mod everywhere;
 mod history;
 mod panes;
 mod sidebar;
@@ -106,6 +107,9 @@ pub struct Covo {
     discarded: RefCell<Option<(adw::Toast, Vec<u64>)>>,
     /// While it is open.
     history: RefCell<Option<Rc<history::History>>>,
+    everywhere: RefCell<Option<Rc<everywhere::Everywhere>>>,
+    /// The line to go to, chosen among those found in every terminal.
+    target: RefCell<Option<everywhere::Target>>,
 }
 
 impl Covo {
@@ -144,6 +148,7 @@ impl Covo {
             unused.append_item(&item);
         }
         menu.append(Some("Find…"), Some("win.find"));
+        menu.append(Some("Find in all terminals…"), Some("win.find-everywhere"));
         menu.append(Some("Go to…"), Some("win.go-to"));
         menu.append(Some("Ports…"), Some("win.ports"));
         menu.append(Some("Split right"), Some("win.split-right"));
@@ -271,6 +276,13 @@ impl Covo {
                 .build();
             find_box.append(&button);
         }
+        let everywhere = gtk::Button::builder()
+            .label("All terminals")
+            .tooltip_text("Find in all terminals (Ctrl+Shift+F again)")
+            .action_name("win.find-everywhere")
+            .css_classes(["flat"])
+            .build();
+        find_box.append(&everywhere);
         let find_bar = gtk::SearchBar::builder().child(&find_box).show_close_button(true).build();
         find_bar.connect_entry(&find_entry);
         content.add_top_bar(&find_bar);
@@ -325,6 +337,8 @@ impl Covo {
             connected: Cell::new(Instant::now()),
             revision: Cell::default(),
             history: RefCell::default(),
+            everywhere: RefCell::default(),
+            target: RefCell::default(),
             loaded: Cell::new(false),
             wants_new: Cell::new(false),
             wants_folder: RefCell::default(),
@@ -398,6 +412,7 @@ impl Covo {
         action("split-down", &["<Ctrl><Shift>e"], |c| c.split(true));
         action("other-pane", &["<Ctrl><Shift>o"], |c| c.focus_other());
         action("find", &["<Ctrl><Shift>f"], |c| c.open_find());
+        action("find-everywhere", &[], |c| c.find_everywhere());
         action("find-older", &[], |c| c.find(Some(true)));
         action("find-newer", &[], |c| c.find(Some(false)));
         action("go-to", &["<Ctrl>k"], |c| c.go_to(""));
@@ -613,6 +628,7 @@ impl Covo {
             News::Changed(id) => {
                 if let Some(tab) = self.tab(id) {
                     tab.view.refresh();
+                    self.aim(false);
                 } else if let Some(link) = &*self.link.borrow() {
                     // Just closed. If it comes back it must start afresh.
                     link.forget(id);
@@ -645,6 +661,7 @@ impl Covo {
             News::Reply(Reply::Select { id }) => self.show_asked(id),
             News::Reply(Reply::Notice { title, body, tab }) => self.notice(&title, &body, tab),
             News::Reply(Reply::Output { text, cut }) => self.copy_output(&text, cut),
+            News::Reply(Reply::Found { turn, tabs }) => self.found_everywhere(turn, tabs),
             News::Reply(Reply::Problem { text }) => {
                 self.wants_beside.set(None);
                 self.toast(&text);
@@ -798,7 +815,12 @@ impl Covo {
 
     // ---- Finding things --------------------------------------------------
 
-    fn open_find(&self) {
+    /// Again, look in every terminal.
+    fn open_find(self: &Rc<Self>) {
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        if self.finding.get().is_some() && focus.is_some_and(|f| f.is_ancestor(&self.find_entry)) {
+            return self.find_everywhere();
+        }
         let Some(tab) = self.selected().filter(|_| self.window.visible_dialog().is_none()) else {
             return;
         };

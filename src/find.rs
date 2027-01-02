@@ -1,5 +1,6 @@
 //! Finding text, links and names of files in what a terminal shows.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use alacritty_terminal::Term;
@@ -14,6 +15,10 @@ const LINK: &str = r#"(?i:https?://|mailto:)[^\x00-\x20\x7f-\x{a0}<>"`{}|\\^⟨�
 
 /// What may be the name of a file: no spaces, quotes or lines of tables and trees.
 const NAME: &str = r#"[^\x00-\x20\x7f-\x{a0}"'`<>|\x{2500}-\x{259f}]+"#;
+
+/// Cells shown before a match and after it starts.
+const BEFORE: usize = 40;
+const AFTER: usize = 200;
 
 /// Part of a line: its number, first column and the one after the last.
 pub type Span = (i32, usize, usize);
@@ -71,6 +76,45 @@ pub fn visible<T>(term: &Term<T>, regex: &mut RegexSearch) -> Vec<Match> {
         .skip_while(|m| m.end().line < top)
         .take_while(|m| m.start().line <= bottom)
         .collect()
+}
+
+/// The first match of each line that has any, history included, from the newest line. Lines
+/// that wrap count as one.
+pub fn lines<T>(term: &Term<T>, regex: &mut RegexSearch) -> Vec<Match> {
+    let start = Point::new(term.topmost_line(), Column(0));
+    let end = Point::new(term.bottommost_line(), term.last_column());
+    let mut found = Vec::new();
+    let mut line_end = None;
+    for m in RegexIter::new(start, end, Direction::Right, term, regex) {
+        if line_end.is_none_or(|end| *m.start() > end) {
+            line_end = Some(term.line_search_right(*m.start()));
+            found.push(m);
+        }
+    }
+    found.reverse();
+    found
+}
+
+/// The text around a match, on its line, and where the match is in it.
+pub fn excerpt<T>(term: &Term<T>, found: &Match) -> (String, Range<usize>) {
+    let (start, end) = (*found.start(), *found.end());
+    let first = term.line_search_left(start).max(start.sub(term, Boundary::Grid, BEFORE));
+    let last = term.line_search_right(end).min(start.add(term, Boundary::Grid, AFTER));
+    let text = |from, to| {
+        let text = term.bounds_to_string(from, to);
+        text.replace(|c: char| c.is_control(), " ")
+    };
+    let mut line = String::new();
+    if first < start {
+        line.push_str(text(first, start.sub(term, Boundary::Grid, 1)).trim_start());
+    }
+    let from = line.len();
+    line.push_str(&text(start, end));
+    let to = line.len();
+    if last > end {
+        line.push_str(text(end.add(term, Boundary::Grid, 1), last).trim_end());
+    }
+    (line, from..to)
 }
 
 /// The parts of each line between two points, both included.
@@ -263,7 +307,7 @@ mod tests {
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::vte::ansi::Processor;
-    use covo_core::proto::Size;
+    use crate::proto::Size;
 
     use super::*;
 
@@ -297,6 +341,32 @@ mod tests {
         assert_eq!(found("aaaaaaaaaaaaaaaaaabcde", "bcde"), [[(0, 18, 20), (1, 0, 2)]]);
         assert_eq!(found("a你好b", "你好"), [[(0, 1, 5)]]);
         assert!(text("").is_none());
+    }
+
+    #[test]
+    fn lines_with_a_text() {
+        let found = |screen: &str, query: &str| {
+            let term = term(screen);
+            let found = lines(&term, &mut text(query).unwrap());
+            let excerpts = found.iter().map(|m| excerpt(&term, m));
+            excerpts.map(|(line, at)| (line[at].to_owned(), line)).collect::<Vec<_>>()
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        // From the newest, one for each line, also out of view.
+        let screen = "an error, Error\r\nx\r\ny\r\nz\r\n\r\n\r\n  error 2  \r\nend";
+        assert_eq!(found(screen, "error"), [pair("error", "error 2"), pair("error", "an error, Error")]);
+        // Wrapped, with wide characters, spaces at the edges, and at the very start and end.
+        assert_eq!(found("one two three four five six", "four f"), [pair("four f", "one two three four five six")]);
+        assert_eq!(found("one two three four five six", "one"), [pair("one", "one two three four five six")]);
+        assert_eq!(found("one two three four five six", "six"), [pair("six", "one two three four five six")]);
+        assert_eq!(found("a你好b", "好"), [pair("好", "a你好b")]);
+        assert_eq!(found("a\tb", "b"), [pair("b", "a b")]);
+        // Only what is around, when the line is very long.
+        let long = format!("{}needle{}", "a".repeat(70), "b".repeat(300));
+        let (_, line) = found(&long, "needle").remove(0);
+        assert!(line.starts_with(&format!("{}needle", "a".repeat(40))), "{line}");
+        assert!(line.len() < 260, "{}", line.len());
+        assert!(found("abc", "x").is_empty());
     }
 
     #[test]

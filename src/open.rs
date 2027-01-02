@@ -7,7 +7,7 @@ use std::path::Path;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::find::Place;
+use covo_core::find::Place;
 
 pub fn open(place: &Place, window: Option<&gtk::Window>) {
     let path = &place.path;

@@ -49,6 +49,13 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.0" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Find a text in all terminals at once, in every project, and go to the line: press Ctrl+Shift+F twice</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.1" date="2027-01-02">
       <description>
         <ul>
