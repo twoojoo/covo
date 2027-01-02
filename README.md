@@ -29,7 +29,9 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 - **Keep alive**, in the command's dialog: if it stops, Covo starts it again after 1 second,
   then 2, 4… up to 30 if it keeps stopping. The pause button next to the command suspends
   this without stopping it. Closing its terminal only puts it out of sight: the command
-  goes on and a click in Commands brings it back. **■** really stops it.
+  goes on and a click in Commands brings it back. **■** really stops it. Those that were on
+  start again at the next login after a logout or a shutdown, and when you open Covo after a
+  crash; not the suspended ones, nor after **Stop everything and quit**.
 - **Start at login**, in the command's dialog: it starts when you log in, without opening
   the window. If you stop it, it stays stopped until the next login. With keep alive it
   retries until the network is ready.
@@ -114,8 +116,12 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
   inside, with the name of what failed. While something is wrong in another project the
   selector itself has a dot: red until that command works or is closed.
 - Drag terminals, commands and projects to reorder them. To move a terminal or a command to
-  another project, right click it or drop it on the selector. Deleting a project keeps its
-  terminals and commands.
+  another project, right click it or drop it on the selector; `Ctrl+Shift+M` moves the
+  terminal in front and goes there with it. Deleting a project keeps its terminals and
+  commands.
+- A terminal moved to a project also goes to its folder, unless it is already inside. If a
+  command is running or something is typed at the prompt, it stays where it was and Covo
+  tells so.
 - Projects, commands and settings are kept in `~/.config/covo/saved.json`. Folders saved with
   earlier versions become projects; the file as it was stays in `saved.json.before-projects`.
 
@@ -128,6 +134,7 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 | `Alt+1` … `Alt+9` | Go to a project, in the order of the selector |
 | `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` | Previous / next project |
 | Two fingers sideways on the sidebar | Previous / next project, with a touchpad |
+| `Ctrl+Shift+M` | Move the terminal to another project |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down, or back to one |
 | `Ctrl+Shift+O` | Go to the other terminal in view |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
@@ -210,7 +217,7 @@ tries them on clean systems and `scripts/key.sh` signs them.
 
 - `covod`, the daemon (user service `covo.service`): terminals, projects, saved
   commands, keep alive. It does not use GTK. It starts when the window first opens, or at login if some
-  command asks for it (Covo enables and disables the service by itself), and stops at logout.
+  command asks for it or is kept alive (Covo enables and disables the service by itself), and stops at logout.
 - `covo`, the window: draws and passes on the keys. It connects to a socket in
   `$XDG_RUNTIME_DIR/covo/` that only the user can access (`src/proto.rs`). The command line has
   a socket of its own (`src/ask.rs`), so it never takes the place of the window.

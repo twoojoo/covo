@@ -28,10 +28,10 @@ use crate::proto::{
 };
 use crate::diary::{self, Capture, Entry, FrozenCapture};
 use crate::handover::{self, Blobs};
-use crate::reopen::{self, Terminal};
+use crate::reopen::{self, Kept, Terminal};
 use crate::ports::{self, Holder, Ports};
 use crate::proto::{TabInfo, take_id};
-use crate::saved::{Command, Saved, expand, home, move_before, shorten};
+use crate::saved::{Command, Saved, expand, home, move_before, project_of, shorten};
 use crate::schedule::{self, Runs};
 use crate::status::{Outcome, Records};
 use crate::session::{self, Client, Hook, Note, Report, Session, paste};
@@ -128,6 +128,10 @@ struct Tab {
     draft: Option<Draft>,
     /// To write at the first prompt, and whether to run it as well.
     text: Option<(String, bool)>,
+    /// There may be something half typed at the prompt.
+    typing: bool,
+    /// The next command is ours, to change folder: as if it never ran.
+    moving: bool,
     ports: Vec<u16>,
     /// Something typed in it was hidden from the history, so its text must not be kept.
     secret: bool,
@@ -178,6 +182,8 @@ struct FrozenTab {
     outcome_told: bool,
     draft: Option<(u64, u64, String, Option<PathBuf>)>,
     text: Option<(String, bool)>,
+    /// Missing when it comes from a version that did not know.
+    typing: Option<bool>,
     ports: Vec<u16>,
     secret: bool,
     reopened: Option<Reopened>,
@@ -390,6 +396,8 @@ struct Daemon {
     selected: Option<u64>,
     saved: Saved,
     kept: HashSet<u64>,
+    /// Those to start again after a shutdown, as they are on disk.
+    lasting: reopen::Lasting,
     /// How many times in a row each kept-alive command stopped early.
     retries: HashMap<u64, u32>,
     failures: HashMap<u64, String>,
@@ -448,6 +456,7 @@ pub fn run(sockets: Sockets, saved: PathBuf, data: PathBuf, login: bool) -> io::
     if login {
         daemon.launch_at_login();
     }
+    daemon.launch_kept();
     daemon.serve(rx);
     Ok(())
 }
@@ -535,6 +544,7 @@ impl Daemon {
             selected: None,
             saved,
             kept: HashSet::new(),
+            lasting: reopen::Lasting::load(data.join("kept.json")),
             retries: HashMap::new(),
             failures: HashMap::new(),
             diary,
@@ -683,6 +693,7 @@ impl Daemon {
             outcome_told: t.program.told,
             draft: t.draft.as_ref().map(|d| (d.id, age(d.started), d.command.clone(), d.folder.clone())),
             text: t.text.clone(),
+            typing: Some(t.typing),
             ports: t.ports.clone(),
             secret: t.secret,
             reopened: t.reopened.as_ref().map(|r| Reopened {
@@ -775,6 +786,8 @@ impl Daemon {
                     folder,
                 }),
                 text: t.text,
+                typing: t.typing.unwrap_or(t.used),
+                moving: false,
                 ports: t.ports,
                 secret: t.secret,
                 reopened: t.reopened,
@@ -888,6 +901,7 @@ impl Daemon {
             for (_, timer) in due {
                 self.elapsed(timer);
             }
+            self.remember_kept();
             self.send_state();
             if std::mem::take(&mut self.update) {
                 self.become_new(&rx);
@@ -970,8 +984,9 @@ impl Daemon {
             Message::Request(from, request) if current(from) => self.request(request),
             Message::Input(from, id, bytes) if current(from) => {
                 if let Some(tab) = self.tab(id) {
-                    tab.used = true;
                     if tab.asking.typed(&bytes) {
+                        tab.used = true;
+                        tab.typing = true;
                         tab.program.seen = true;
                     }
                     tab.session.write(bytes);
@@ -1143,10 +1158,11 @@ impl Daemon {
             }
             Request::MoveTab { id, before, project } => {
                 let project = self.known(project);
-                if let Some(tab) = self.tab(id) {
-                    tab.project = project;
-                }
+                let moved = self.tab(id).is_some_and(|t| std::mem::replace(&mut t.project, project) != project);
                 move_before(&mut self.tabs, id, before, |t| t.id);
+                if let Some(project) = project.filter(|_| moved) {
+                    self.follow_project(id, project);
+                }
             }
             Request::MoveCommand { command, before, project } => {
                 let result = self.saved.move_command(command, before, self.known(project));
@@ -1210,7 +1226,12 @@ impl Daemon {
                     self.answer(Ask::Stop { command: id });
                 }
             }
-            Request::Shutdown => self.finish(),
+            Request::Shutdown => {
+                // Unlike at logout, the user wants these stopped.
+                self.kept.clear();
+                self.remember_kept();
+                self.finish();
+            }
         }
     }
 
@@ -1334,6 +1355,67 @@ impl Daemon {
         all.map(|c| (c.id, c.name().to_owned())).collect()
     }
 
+    /// Take a terminal to the folder of the project it was moved to, unless it is busy.
+    fn follow_project(&mut self, id: u64, project: u64) {
+        let Some(folder) = self.saved.projects.iter().find(|p| p.id == project).map(|p| expand(&p.folder)) else {
+            return;
+        };
+        let projects = self.saved.projects.clone();
+        let Some(tab) = self.tab(id).filter(|t| t.saved.is_none()) else { return };
+        let now = tab.session.cwd().or(tab.folder.clone());
+        if now.as_ref().is_some_and(|f| project_of(&projects, f) == Some(project)) {
+            return;
+        }
+        if !folder.is_dir() {
+            return self.problem(format!("Moved, but its folder {} does not exist", shorten(&folder)));
+        }
+        if !tab.used && tab.status == Status::Idle {
+            return self.open_again(id, folder);
+        }
+        let busy = tab.running() || tab.session.foreground().is_some();
+        // What was typed may have been deleted.
+        let typing = tab.typing && !tab.session.at_empty_prompt() || tab.text.is_some();
+        let mode = *tab.session.screen().term.mode();
+        let ready = tab.session.hook == Hook::Working && !mode.contains(TermMode::ALT_SCREEN);
+        let reason = match change_folder(&folder) {
+            Some(text) if ready && !busy && !typing => {
+                // Ctrl+E, Ctrl+U: something typed while the last command ran may be there.
+                let mut bytes = b"\x05\x15".to_vec();
+                // Not as a paste: fish would take the space away.
+                bytes.extend(text.into_bytes());
+                bytes.push(b'\r');
+                tab.moving = true;
+                tab.session.write(bytes);
+                return;
+            }
+            _ if busy => " while a command runs",
+            _ if typing => ", not to lose what is typed",
+            _ => "",
+        };
+        let now = now.map_or_else(|| "where it was".into(), |f| format!("in {}", shorten(&f)));
+        self.problem(format!("Moved. The terminal stays {now}{reason}"));
+    }
+
+    /// Nothing was done in it: as if it had been opened there.
+    fn open_again(&mut self, id: u64, folder: PathBuf) {
+        let Some(size) = self.tab(id).map(|t| t.size) else { return };
+        let (session, number) = match self.spawn(id, &folder, None, size, b"") {
+            Ok(spawned) => spawned,
+            Err(error) => return self.problem(format!("Could not open the terminal: {error}")),
+        };
+        let client = self.client.clone();
+        let Some(tab) = self.tab(id) else { return };
+        if let Some(client) = client.filter(|c| tab.session.is_watched_by(c)) {
+            session.watch(&client);
+        }
+        tab.session = session;
+        tab.session_number = number;
+        tab.started = Instant::now();
+        tab.folder = Some(folder);
+        tab.typing = false;
+        tab.asking = Asking::default();
+    }
+
     /// Write something at the first prompt of a new terminal.
     fn type_later(&mut self, id: u64, text: String, run: bool) {
         let Some(tab) = self.tab(id) else { return };
@@ -1404,6 +1486,7 @@ impl Daemon {
                     if run {
                         bytes.push(b'\r');
                     }
+                    tab.typing = true;
                     tab.session.write(bytes);
                 }
             }
@@ -1431,6 +1514,13 @@ impl Daemon {
             Note::Shell(report) => {
                 tab.session.hook = Hook::Working;
                 match report {
+                    Report::Start(None) if tab.moving => (),
+                    Report::End(_) if tab.moving => {
+                        tab.moving = false;
+                        tab.typing = false;
+                        tab.session.take_output();
+                        tab.folder = tab.session.cwd().or(tab.folder.take());
+                    }
                     Report::Start(command) => self.started(index, command),
                     Report::End(status) => self.ended(index, status),
                 }
@@ -1558,6 +1648,8 @@ impl Daemon {
             program: Program::default(),
             draft,
             text: None,
+            typing: false,
+            moving: false,
             ports: Vec::new(),
             secret: false,
             reopened: None,
@@ -1648,6 +1740,7 @@ impl Daemon {
         tab.draft = draft;
         tab.secret |= command.is_none();
         tab.reopened = None;
+        tab.moving = false;
         tab.serial += 1;
         tab.used = true;
         tab.stops = 0;
@@ -1662,6 +1755,7 @@ impl Daemon {
     fn ended(&mut self, index: usize, status: i32) {
         let tab = &mut self.tabs[index];
         let id = tab.id;
+        tab.typing = false;
         tab.folder = tab.session.cwd().or(tab.folder.take());
         tab.program.change(Records::end);
         tab.update_blocked();
@@ -1862,6 +1956,29 @@ impl Daemon {
         }
     }
 
+    /// The commands kept alive that were on when the previous daemon ended, unless the user
+    /// stopped everything.
+    fn launch_kept(&mut self) {
+        let select = self.select;
+        for Kept { command: id, hidden } in self.lasting.list().to_vec() {
+            let wanted = self.saved.commands.iter().any(|c| c.id == id && c.keep_alive);
+            if wanted && !self.tabs.iter().any(|t| t.saved_id() == Some(id)) {
+                self.start_unasked(id, !hidden);
+            }
+        }
+        self.select = select;
+    }
+
+    fn remember_kept(&mut self) {
+        let on = self.tabs.iter().filter_map(|t| {
+            let command = t.saved_id().filter(|id| self.kept.contains(id))?;
+            Some(Kept { command, hidden: t.hidden })
+        });
+        if let Err(error) = self.lasting.set(on.collect()) {
+            eprintln!("could not remember the commands kept alive: {error}");
+        }
+    }
+
     /// Commands with a schedule, and when each is due.
     fn scheduled(&self) -> impl Iterator<Item = (u64, Option<i64>)> {
         self.saved.commands.iter().filter(|c| !c.keep_alive).filter_map(|c| {
@@ -1902,17 +2019,22 @@ impl Daemon {
             if self.tabs.iter().any(|t| t.saved_id() == Some(id)) {
                 continue;
             }
-            let Some(command) = self.saved.commands.iter().find(|c| c.id == id).cloned() else {
-                continue;
-            };
-            let folder = expand(&command.folder);
-            if folder.is_dir() {
-                self.start(command, folder, false);
-            } else {
-                let reason = format!("Folder {} does not exist", command.folder);
-                self.notice(format!("“{}” failed", command.name()), reason.clone(), None);
-                self.failures.insert(id, reason);
-            }
+            self.start_unasked(id, false);
+        }
+    }
+
+    /// Start a saved command that the user did not ask for just now.
+    fn start_unasked(&mut self, id: u64, show: bool) {
+        let Some(command) = self.saved.commands.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        let folder = expand(&command.folder);
+        if folder.is_dir() {
+            self.start(command, folder, show);
+        } else {
+            let reason = format!("Folder {} does not exist", command.folder);
+            self.notice(format!("“{}” failed", command.name()), reason.clone(), None);
+            self.failures.insert(id, reason);
         }
     }
 
@@ -2089,6 +2211,23 @@ impl Daemon {
     }
 }
 
+/// What to type to go to a folder, in any shell. With a space in front, to stay out of the
+/// history.
+fn change_folder(folder: &Path) -> Option<String> {
+    let path = folder.to_str()?;
+    // Shells do not agree on how to write these.
+    if path.contains(|c: char| c.is_control() || c == '\\') {
+        return None;
+    }
+    let plain = |text: &str| text.chars().all(|c| c.is_alphanumeric() || "/._-+,@".contains(c));
+    let short = shorten(folder);
+    Some(if plain(short.strip_prefix('~').unwrap_or(&short)) {
+        format!(" cd {short}")
+    } else {
+        format!(" cd '{}'", path.replace('\'', r"'\''"))
+    })
+}
+
 /// The two largest units are enough.
 pub fn duration(time: Duration) -> String {
     let secs = time.as_secs();
@@ -2137,6 +2276,18 @@ fn notify_desktop(title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_folder() {
+        let text = |path: &str| change_folder(Path::new(path));
+        assert_eq!(text("/srv/my-api_2").unwrap(), " cd /srv/my-api_2");
+        assert_eq!(text("/srv/my api").unwrap(), " cd '/srv/my api'");
+        assert_eq!(text("/srv/it's $HOME").unwrap(), r" cd '/srv/it'\''s $HOME'");
+        assert_eq!(text("/srv/~x").unwrap(), " cd '/srv/~x'");
+        assert_eq!(change_folder(&crate::saved::home().join("dev")).unwrap(), " cd ~/dev");
+        assert_eq!(change_folder(&crate::saved::home()).unwrap(), " cd ~");
+        assert!(text("/srv/a\nb").is_none() && text(r"/srv/a\b").is_none());
+    }
 
     #[test]
     fn durations() {

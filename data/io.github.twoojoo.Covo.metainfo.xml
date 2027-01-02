@@ -49,6 +49,14 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.1" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Ctrl+Shift+M moves the terminal to another project, and to its folder</li>
+          <li>Commands kept alive start again by themselves after a logout, a shutdown or a crash, if they were on</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2027-01-02">
       <description>
         <ul>

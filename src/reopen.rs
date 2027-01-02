@@ -1,5 +1,6 @@
 //! What is needed to open the same terminals again after a logout or a shutdown, kept in
-//! ~/.local/share/covo/terminals: a list, and a file with the text of each.
+//! ~/.local/share/covo/terminals: a list, and a file with the text of each. The commands kept
+//! alive, which start again instead, are in kept.json next to it.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -117,6 +118,44 @@ impl Store {
     }
 }
 
+/// A saved command that was being kept alive.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub command: u64,
+    /// Its terminal was out of sight.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+pub struct Lasting {
+    path: PathBuf,
+    list: Vec<Kept>,
+}
+
+impl Lasting {
+    /// Losing them only means starting them by hand.
+    pub fn load(path: PathBuf) -> Self {
+        let list = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        Self { path, list: list.unwrap_or_default() }
+    }
+
+    pub fn list(&self) -> &[Kept] {
+        &self.list
+    }
+
+    /// Only writes changes. A failure is not tried again before the next one.
+    pub fn set(&mut self, list: Vec<Kept>) -> io::Result<()> {
+        if list == self.list {
+            return Ok(());
+        }
+        self.list = list;
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        write(&self.path, &serde_json::to_vec(&self.list)?)
+    }
+}
+
 /// In one go: the computer may go off at any time.
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let new = path.with_extension("new");
@@ -130,6 +169,26 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn kept_commands() {
+        let dir = std::env::temp_dir().join(format!("covo-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("kept.json");
+        let mut lasting = Lasting::load(path.clone());
+        assert!(lasting.list().is_empty());
+        // Nothing to write yet.
+        lasting.set(Vec::new()).unwrap();
+        assert!(!path.exists());
+        let on = vec![Kept { command: 3, hidden: true }, Kept { command: 1, hidden: false }];
+        lasting.set(on.clone()).unwrap();
+        assert_eq!(Lasting::load(path.clone()).list(), on);
+        lasting.set(Vec::new()).unwrap();
+        assert!(Lasting::load(path.clone()).list().is_empty());
+        fs::write(&path, "broken").unwrap();
+        assert!(Lasting::load(path).list().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_changes_are_written() {

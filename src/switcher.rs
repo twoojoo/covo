@@ -26,12 +26,14 @@ pub struct Port {
 
 pub fn present(
     window: &adw::ApplicationWindow,
+    title: &str,
+    placeholder: &str,
     items: Vec<Item>,
     query: &str,
     closed: impl Fn() + 'static,
 ) {
     let entry = gtk::SearchEntry::builder()
-        .placeholder_text("Terminals, commands, projects, :ports")
+        .placeholder_text(placeholder)
         .search_delay(0)
         .hexpand(true)
         .margin_top(12)
@@ -58,7 +60,7 @@ pub fn present(
     content.append(&entry);
     content.append(&scroller);
     let dialog = adw::Dialog::builder()
-        .title("Go to")
+        .title(title)
         .content_width(460)
         .content_height(380)
         .child(&content)

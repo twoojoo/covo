@@ -88,6 +88,10 @@ pub struct Covo {
     shown_before: RefCell<HashMap<Option<u64>, Shown>>,
     /// A new terminal was asked for, to go next to the one in front: below, if true.
     wants_beside: Cell<Option<bool>>,
+    /// Projects in view before this one, the latest first.
+    recent: RefCell<Vec<Option<u64>>>,
+    /// The terminal moved to another project, to go after it once it is there.
+    following: Cell<Option<(u64, Option<u64>)>>,
     /// The row being dragged.
     dragged: Cell<Option<sidebar::Entry>>,
     /// As last told by the daemon.
@@ -331,6 +335,8 @@ impl Covo {
             shown: Cell::default(),
             shown_before: RefCell::default(),
             wants_beside: Cell::default(),
+            recent: RefCell::default(),
+            following: Cell::default(),
             dragged: Cell::default(),
             state: RefCell::default(),
             link: RefCell::default(),
@@ -417,6 +423,7 @@ impl Covo {
         action("find-newer", &[], |c| c.find(Some(false)));
         action("go-to", &["<Ctrl>k"], |c| c.go_to(""));
         action("ports", &[], |c| c.go_to(":"));
+        action("move-to-project", &["<Ctrl><Shift>m"], |c| c.choose_project());
         action("zoom-in", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"], |c| {
             c.set_zoom(c.zoom.get() + 1)
         });
@@ -776,6 +783,12 @@ impl Covo {
         } else if self.project.get() != before {
             self.bring(None);
         }
+        if let Some((id, project)) = self.following.get()
+            && self.tab(id).is_none_or(|t| t.info().project == project)
+        {
+            self.following.set(None);
+            self.show_tab(id);
+        }
         self.check_shown();
         self.tell_seen();
 
@@ -984,7 +997,8 @@ impl Covo {
         items.extend(self.port_items(&state));
         drop(state);
         let covo = Rc::downgrade(self);
-        switcher::present(&self.window, items, query, move || {
+        let looked = "Terminals, commands, projects, :ports";
+        switcher::present(&self.window, "Go to", looked, items, query, move || {
             if let Some(covo) = covo.upgrade() {
                 covo.focus_terminal();
             }
@@ -1046,9 +1060,14 @@ impl Covo {
 
     /// Tells whether it changed.
     fn set_project(&self, id: Option<u64>) -> bool {
-        if self.project.replace(id) == id {
+        let before = self.project.replace(id);
+        if before == id {
             return false;
         }
+        let mut recent = self.recent.borrow_mut();
+        recent.retain(|p| *p != before && *p != id);
+        recent.insert(0, before);
+        drop(recent);
         self.shown.set(self.shown_before.borrow().get(&id).copied().unwrap_or_default());
         if let Err(error) = store("project", id.unwrap_or(0)) {
             self.toast(&format!("Could not save the project in view: {error}"));

@@ -778,6 +778,56 @@ impl Covo {
         menu
     }
 
+    /// Move the terminal in front to another project, and go there with it.
+    pub(super) fn choose_project(self: &Rc<Self>) {
+        let Some(tab) = self.selected().filter(|_| self.window.visible_dialog().is_none()) else {
+            return;
+        };
+        let state = self.state.borrow();
+        let recent = self.recent.borrow();
+        let mut projects: Vec<_> = state.projects.iter().map(|p| Some(p.id)).collect();
+        projects.push(None);
+        projects.retain(|p| *p != tab.info().project);
+        // The sort is stable: the others stay as in the selector.
+        projects.sort_by_key(|p| recent.iter().position(|r| r == p).unwrap_or(usize::MAX));
+        if state.projects.is_empty() || projects == [None] {
+            return self.toast("There is no other project: add one from the selector");
+        }
+        let (id, saved) = (tab.id, tab.info().saved);
+        let items = projects.into_iter().map(|project| {
+            let covo = Rc::downgrade(self);
+            let folder = state.projects.iter().find(|p| Some(p.id) == project).map(|p| p.folder.clone());
+            switcher::Item {
+                icon: "folder-symbolic",
+                name: project_name(&state, project).to_owned(),
+                detail: folder.as_deref().map(|f| shorten(&expand(f))).unwrap_or_default(),
+                kind: "",
+                run: Box::new(move || {
+                    let Some(covo) = covo.upgrade() else { return };
+                    // Closed meanwhile, as nobody had used it.
+                    if covo.tab(id).is_none() {
+                        let folder = folder.as_deref().map(expand);
+                        return covo.request(Request::Open { folder, project, text: None });
+                    }
+                    covo.following.set(Some((id, project)));
+                    covo.request(match saved {
+                        Some(command) => Request::MoveCommand { command, before: None, project },
+                        None => Request::MoveTab { id, before: None, project },
+                    });
+                }),
+                port: None,
+            }
+        });
+        let items = items.collect();
+        drop((state, recent));
+        let covo = Rc::downgrade(self);
+        switcher::present(&self.window, "Move to project", "Move to project…", items, "", move || {
+            if let Some(covo) = covo.upgrade() {
+                covo.focus_terminal();
+            }
+        });
+    }
+
     fn row_menu(&self, entry: Entry) -> gio::Menu {
         let menu = gio::Menu::new();
         let add = |label: &str, action: &str, id: u64| {

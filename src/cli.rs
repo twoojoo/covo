@@ -134,7 +134,8 @@ Usage:
 Options:
   -y, --yes    Do not ask. Needed where there is no terminal to answer from
 
-Scheduled commands, and those kept alive, start again once you open Covo or log in.
+Scheduled commands start again once you open Covo or log in. Those kept alive do not: start
+them when you need them.
 ";
 
 const COMPLETION: &str = include_str!("../data/completion.bash");

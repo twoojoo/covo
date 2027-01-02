@@ -270,7 +270,7 @@ impl Saved {
 
     /// Whether something must happen even if the user never opens the window.
     pub fn needs_login(&self) -> bool {
-        self.commands.iter().any(|c| c.at_login || c.schedule.is_some())
+        self.commands.iter().any(|c| c.at_login || c.keep_alive || c.schedule.is_some())
     }
 
     pub fn set_close_unused(&mut self, secs: u32) -> io::Result<()> {

@@ -668,6 +668,19 @@ impl Session {
         self.screen().capture.clone()
     }
 
+    /// Whether the cursor is at a prompt with nothing written after it, as far as can be seen.
+    pub fn at_empty_prompt(&self) -> bool {
+        let term = &self.screen().term;
+        let cursor = term.grid().cursor.point;
+        let Some(before) = cursor.column.0.checked_sub(1) else { return false };
+        let text = |from, to| {
+            let (from, to) = (Point::new(cursor.line, from), Point::new(cursor.line, to));
+            term.bounds_to_string(from, to)
+        };
+        is_prompt(&text(Column(0), Column(before)))
+            && text(cursor.column, term.last_column()).trim().is_empty()
+    }
+
     /// Changes whenever something is printed.
     pub fn received(&self) -> u64 {
         self.screen().received
@@ -996,6 +1009,15 @@ pub fn paste(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
+/// Only what is surely a prompt. Not those with ">": shells also ask for the rest of an
+/// unfinished command that way.
+fn is_prompt(line: &str) -> bool {
+    let mut words = line.split_whitespace().rev();
+    let sign = |word: &str| word.ends_with(['$', '%', '#', '❯', '➜', 'λ']);
+    // An earlier one means that the last was typed.
+    words.next().is_some_and(sign) && !words.any(sign)
+}
+
 fn parse_report(token: &str, title: &str) -> Option<Report> {
     let mut parts = title.strip_prefix("covo;")?.splitn(3, ';');
     if parts.next()? != token {
@@ -1091,6 +1113,16 @@ mod tests {
         assert_eq!(parse_report("t", "covo;x;start;bHMgLWw="), None);
         assert_eq!(parse_report("t", "user@host: ~"), None);
         assert_eq!(parse_report("t", "covo;t"), None);
+    }
+
+    #[test]
+    fn empty_prompts() {
+        for line in ["me@pc:~/dev$ ", "$", "~/dev  main ❯❯ ", "pc% ", "root@pc:/# "] {
+            assert!(is_prompt(line), "{line}");
+        }
+        for line in ["", "  ", "me@pc:~$ ls", "me@pc:~$ echo 5% ", "❯ echo $", "> ", "dquote> "] {
+            assert!(!is_prompt(line), "{line}");
+        }
     }
 
     #[test]
