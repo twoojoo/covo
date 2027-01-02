@@ -2,7 +2,9 @@
 //! One thread takes all decisions; the others only bring it messages.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -15,11 +17,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::TermMode;
+use serde::{Deserialize, Serialize};
 
 use crate::ask::{self, Answer, Ask};
 use crate::colors::Palette;
 use crate::proto::{self, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State, Status};
 use crate::diary::{self, Entry};
+use crate::handover::{self, Blobs};
+use crate::reopen::{self, Terminal};
+use crate::ports::{self, Holder, Ports};
 use crate::proto::{TabInfo, take_id};
 use crate::saved::{Command, Saved, expand, home, move_before, shorten};
 use crate::schedule::{self, Runs};
@@ -54,6 +60,8 @@ const SETTLE: i64 = 30;
 const ASLEEP: i64 = 60;
 /// Failures in a row before bothering the user about a kept-alive command.
 const NOTIFY_AFTER: u32 = 5;
+/// How often the terminals are written down, to open them again after a shutdown.
+const SAVE_EVERY: Duration = Duration::from_secs(15);
 
 enum Message {
     Connected(UnixStream),
@@ -70,6 +78,7 @@ enum Message {
     DiaryChanged,
 }
 
+#[derive(Serialize, Deserialize)]
 enum Timer {
     Name { tab: u64, serial: u64 },
     RunAgain { tab: u64 },
@@ -110,6 +119,86 @@ struct Tab {
     draft: Option<Draft>,
     /// To write at the first prompt, and whether to run it as well.
     text: Option<(String, bool)>,
+    ports: Vec<u16>,
+    /// Something typed in it was hidden from the history, so its text must not be kept.
+    secret: bool,
+    /// Opened again after a shutdown, and nothing was run in it since.
+    reopened: Option<Reopened>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Reopened {
+    text: Vec<u8>,
+    running: Option<String>,
+}
+
+/// A terminal on its way to the next version of this program. Times are in milliseconds
+/// since they happened.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct FrozenTab {
+    id: u64,
+    session: session::Frozen,
+    session_number: u64,
+    size: (usize, usize),
+    status: Option<Status>,
+    serial: u64,
+    command: Option<String>,
+    current: Option<String>,
+    custom_name: Option<String>,
+    stops: u32,
+    restarting: bool,
+    saved: Option<Command>,
+    started: u64,
+    used: bool,
+    folder: Option<PathBuf>,
+    hidden: bool,
+    project: Option<u64>,
+    called: Option<String>,
+    question: Option<String>,
+    blocked: Option<String>,
+    told: Option<String>,
+    records: Records,
+    speaks: bool,
+    seen: bool,
+    outcome_told: bool,
+    draft: Option<(u64, u64, String, Option<PathBuf>)>,
+    text: Option<(String, bool)>,
+    ports: Vec<u16>,
+    secret: bool,
+    reopened: Option<Reopened>,
+}
+
+/// Everything the next version needs to go on from here. Fields may be added, with a
+/// default; if one changes meaning, `FORMAT` must go up.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Frozen {
+    format: u32,
+    listener: RawFd,
+    questions: RawFd,
+    lock: RawFd,
+    tabs: Vec<FrozenTab>,
+    selected: Option<u64>,
+    kept: Vec<u64>,
+    retries: Vec<(u64, u32)>,
+    failures: Vec<(u64, String)>,
+    diary_changes: u64,
+    last_entry: u64,
+    checked: i64,
+    settled: i64,
+    dark: bool,
+    last_number: u64,
+    /// Milliseconds left.
+    timers: Vec<(u64, Timer)>,
+}
+
+const FORMAT: u32 = 1;
+
+fn ago(millis: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_millis(millis)).unwrap_or(now)
 }
 
 struct Draft {
@@ -231,6 +320,8 @@ impl Tab {
             project: self.saved.as_ref().map_or(self.project, |s| s.project),
             asking: self.asking.now().filter(|_| self.running()).cloned(),
             outcome: self.program.outcome(),
+            ports: self.ports.clone(),
+            root: self.session.shell_pid,
         }
     }
 
@@ -291,6 +382,17 @@ struct Daemon {
     diary_changes: u64,
     last_entry: u64,
     runs: Runs,
+    ports: Ports,
+    store: reopen::Store,
+    stored: Instant,
+    sockets: Sockets,
+    /// Asked to become another version, which is done between two messages.
+    update: bool,
+    /// Who asked is waiting to know why it did not, if so.
+    asked: bool,
+    update_problem: Option<String>,
+    /// Not to be tried again each time a window connects.
+    update_failed: bool,
     /// Time of the last check of scheduled commands, and when they may start again.
     checked: i64,
     settled: i64,
@@ -314,88 +416,434 @@ extern "C" fn on_terminate(_: i32) {
     TERMINATED.store(true, Ordering::Relaxed);
 }
 
+/// What makes this the daemon, and not just any process.
+pub struct Sockets {
+    pub listener: UnixListener,
+    pub questions: UnixListener,
+    /// Held as long as a daemon lives.
+    pub lock: File,
+}
+
 /// Serve until asked to shut down. `login` is set for the first run since the user logged in.
-pub fn run(listener: UnixListener, questions: UnixListener, saved: PathBuf, data: PathBuf, login: bool) {
-    let (tx, rx) = mpsc::channel();
-    let terminate = on_terminate as extern "C" fn(i32);
-    unsafe { libc::signal(libc::SIGTERM, terminate as libc::sighandler_t) };
-    thread::spawn({
-        let tx = tx.clone();
-        move || {
-            for stream in listener.incoming().flatten() {
-                if tx.send(Message::Connected(stream)).is_err() {
-                    break;
-                }
-            }
-        }
-    });
-    ask::serve(questions, {
-        let tx = tx.clone();
-        move |ask| {
-            let (answer, answers) = mpsc::channel();
-            tx.send(Message::Ask(ask, answer)).ok()?;
-            answers.recv().ok()
-        }
-    });
-    let (saved, problem) = Saved::load(saved);
-    // One thread, so that the last change wins.
-    let (at_login, changes) = mpsc::channel();
-    thread::spawn({
-        let tx = tx.clone();
-        move || {
-            for on in changes {
-                if let Err(error) = start_at_login(on) {
-                    let text = format!("Could not change start at login: {error}");
-                    let _ = tx.send(Message::Problem(text));
-                }
-            }
-        }
-    });
-    let diary = diary::Writer::new(data.join("diary"), saved.diary_days, {
-        let tx = tx.clone();
-        move |result| {
-            let _ = tx.send(match result {
-                Ok(()) => Message::DiaryChanged,
-                Err(error) => Message::Problem(format!("Could not write the history: {error}")),
-            });
-        }
-    });
-    let mut daemon = Daemon {
-        tx,
-        timers: vec![(Instant::now() + POLL, Timer::Poll)],
-        tabs: Vec::new(),
-        selected: None,
-        saved,
-        kept: HashSet::new(),
-        retries: HashMap::new(),
-        failures: HashMap::new(),
-        diary,
-        diary_changes: 0,
-        last_entry: 0,
-        runs: Runs::load(data.join("runs.json")),
-        checked: schedule::now(),
-        settled: schedule::now() + SETTLE,
-        client: None,
-        sent: None,
-        select: None,
-        dark: false,
-        last_number: 0,
-        quit: false,
-        problem: problem
-            .map(|p| format!("Saved commands are unreadable, set aside in {p}")),
-        at_login,
-    };
-    // The file may have been edited by hand.
-    if daemon.saved.needs_login() {
-        let _ = daemon.at_login.send(true);
-    }
+pub fn run(sockets: Sockets, saved: PathBuf, data: PathBuf, login: bool) -> io::Result<()> {
+    let (mut daemon, rx) = Daemon::new(sockets, saved, data)?;
+    daemon.reopen();
     if login {
         daemon.launch_at_login();
     }
     daemon.serve(rx);
+    Ok(())
+}
+
+/// Go on from where the previous version left, in this same process.
+pub fn resume(state: impl Read, saved: PathBuf, data: PathBuf) -> io::Result<()> {
+    let (frozen, blobs) = handover::read::<Frozen>(state)?;
+    for fd in [frozen.listener, frozen.questions, frozen.lock] {
+        handover::keep(fd, false);
+    }
+    let sockets = unsafe {
+        Sockets {
+            listener: UnixListener::from_raw_fd(frozen.listener),
+            questions: UnixListener::from_raw_fd(frozen.questions),
+            lock: File::from_raw_fd(frozen.lock),
+        }
+    };
+    let (mut daemon, rx) = Daemon::new(sockets, saved, data)?;
+    daemon.thaw(frozen, &blobs);
+    daemon.serve(rx);
+    Ok(())
+}
+
+/// Whether this version can go on from there. It must not touch anything.
+pub fn check(state: impl Read) -> bool {
+    handover::read::<Frozen>(state).is_ok_and(|(frozen, blobs)| {
+        frozen.format == FORMAT && frozen.tabs.iter().all(|t| t.session.check(&blobs))
+    })
 }
 
 impl Daemon {
+    fn new(sockets: Sockets, saved: PathBuf, data: PathBuf) -> io::Result<(Self, Receiver<Message>)> {
+        let (tx, rx) = mpsc::channel();
+        let terminate = on_terminate as extern "C" fn(i32);
+        // The service manager sends both, one right after the other.
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            unsafe { libc::signal(signal, terminate as libc::sighandler_t) };
+        }
+        let listener = sockets.listener.try_clone()?;
+        thread::spawn({
+            let tx = tx.clone();
+            move || {
+                for stream in listener.incoming().flatten() {
+                    if tx.send(Message::Connected(stream)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        ask::serve(sockets.questions.try_clone()?, {
+            let tx = tx.clone();
+            move |ask| {
+                let (answer, answers) = mpsc::channel();
+                tx.send(Message::Ask(ask, answer)).ok()?;
+                answers.recv().ok()
+            }
+        });
+        let (saved, problem) = Saved::load(saved);
+        // One thread, so that the last change wins.
+        let (at_login, changes) = mpsc::channel();
+        thread::spawn({
+            let tx = tx.clone();
+            move || {
+                for on in changes {
+                    if let Err(error) = start_at_login(on) {
+                        let text = format!("Could not change start at login: {error}");
+                        let _ = tx.send(Message::Problem(text));
+                    }
+                }
+            }
+        });
+        let diary = diary::Writer::new(data.join("diary"), saved.diary_days, {
+            let tx = tx.clone();
+            move |result| {
+                let _ = tx.send(match result {
+                    Ok(()) => Message::DiaryChanged,
+                    Err(error) => Message::Problem(format!("Could not write the history: {error}")),
+                });
+            }
+        });
+        let daemon = Self {
+            tx,
+            timers: vec![(Instant::now() + POLL, Timer::Poll)],
+            tabs: Vec::new(),
+            selected: None,
+            saved,
+            kept: HashSet::new(),
+            retries: HashMap::new(),
+            failures: HashMap::new(),
+            diary,
+            diary_changes: 0,
+            last_entry: 0,
+            runs: Runs::load(data.join("runs.json")),
+            ports: Ports::default(),
+            store: reopen::Store::new(data.join("terminals")),
+            stored: Instant::now(),
+            sockets,
+            update: false,
+            asked: false,
+            update_problem: None,
+            update_failed: false,
+            checked: schedule::now(),
+            settled: schedule::now() + SETTLE,
+            client: None,
+            sent: None,
+            select: None,
+            dark: false,
+            last_number: 0,
+            quit: false,
+            problem: problem.map(|p| format!("Saved commands are unreadable, set aside in {p}")),
+            at_login,
+        };
+        // The file may have been edited by hand.
+        if daemon.saved.needs_login() {
+            let _ = daemon.at_login.send(true);
+        }
+        Ok((daemon, rx))
+    }
+
+    // ---- Becoming another version ----------------------------------------
+
+    /// Only returns if it stays this version, with everything as it was.
+    fn become_new(&mut self, rx: &Receiver<Message>) {
+        let program = match handover::is_replaced().and_then(|new| Ok((new, handover::program()?))) {
+            Ok((true, program)) => program,
+            Ok((false, _)) => return,
+            Err(error) => return self.not_updated(error),
+        };
+        // Before the last message, which would wait behind their output.
+        self.tabs.iter_mut().for_each(|t| {
+            t.session.pause();
+        });
+        if let Some(client) = &self.client {
+            client.push(proto::json(&Reply::Updating));
+            client.flush();
+            client.stop_listening();
+        }
+        // Down to the last key typed in it.
+        let start = Instant::now();
+        while self.client.is_some() && start.elapsed() < Duration::from_secs(1) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                // It connects again, to the new version.
+                Ok(Message::Connected(_)) | Err(_) => (),
+                Ok(message) => self.handle(message),
+            }
+        }
+        if let Some(client) = self.client.take() {
+            client.close();
+        }
+        // What they had already said must be dealt with, which may start others.
+        loop {
+            let paused = self.tabs.iter_mut().filter_map(|t| t.session.pause().then_some(())).count();
+            let mut said = 0;
+            while let Ok(message) = rx.try_recv() {
+                if !matches!(message, Message::Connected(_)) {
+                    self.handle(message);
+                }
+                said += 1;
+            }
+            if self.quit {
+                return;
+            }
+            if paused == 0 && said == 0 {
+                break;
+            }
+        }
+        self.diary.flush();
+        let held = session::hold_exits();
+        let error = match self.freeze() {
+            Ok(state) => match handover::check(&program, &state) {
+                Ok(()) => handover::replace(&program, &state, &self.files()),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        drop(held);
+        for tab in &mut self.tabs {
+            if let Err(error) = tab.session.go_on() {
+                eprintln!("terminal {}: {error}", tab.id);
+            }
+        }
+        self.not_updated(error);
+    }
+
+    fn not_updated(&mut self, error: io::Error) {
+        eprintln!("could not update: {error}");
+        (self.update, self.update_failed) = (false, true);
+        if std::mem::take(&mut self.asked) {
+            self.update_problem = Some(error.to_string());
+        }
+    }
+
+    /// Those that the next version needs open.
+    fn files(&self) -> Vec<RawFd> {
+        let sockets = [
+            self.sockets.listener.as_raw_fd(),
+            self.sockets.questions.as_raw_fd(),
+            self.sockets.lock.as_raw_fd(),
+        ];
+        sockets.into_iter().chain(self.tabs.iter().map(|t| t.session.master_fd())).collect()
+    }
+
+    fn freeze(&self) -> io::Result<File> {
+        let mut blobs = Blobs::default();
+        let now = Instant::now();
+        let age = |at: Instant| now.saturating_duration_since(at).as_millis() as u64;
+        let tabs = self.tabs.iter().map(|t| FrozenTab {
+            id: t.id,
+            session: t.session.freeze(&mut blobs),
+            session_number: t.session_number,
+            size: (t.size.cols, t.size.lines),
+            status: Some(t.status),
+            serial: t.serial,
+            command: t.command.clone(),
+            current: t.current.clone(),
+            custom_name: t.custom_name.clone(),
+            stops: t.stops,
+            restarting: t.restarting,
+            saved: t.saved.clone(),
+            started: age(t.started),
+            used: t.used,
+            folder: t.folder.clone(),
+            hidden: t.hidden,
+            project: t.project,
+            called: t.asking.called.clone(),
+            question: t.asking.question.clone(),
+            blocked: t.asking.blocked.clone(),
+            told: t.asking.told.clone(),
+            records: t.program.records.clone(),
+            speaks: t.program.speaks,
+            seen: t.program.seen,
+            outcome_told: t.program.told,
+            draft: t.draft.as_ref().map(|d| (d.id, age(d.started), d.command.clone(), d.folder.clone())),
+            text: t.text.clone(),
+            ports: t.ports.clone(),
+            secret: t.secret,
+            reopened: t.reopened.as_ref().map(|r| Reopened {
+                text: r.text.clone(),
+                running: r.running.clone(),
+            }),
+        });
+        let left = |at: Instant| at.saturating_duration_since(now).as_millis() as u64;
+        let timer = |timer: &Timer| match *timer {
+            Timer::Name { tab, serial } => Timer::Name { tab, serial },
+            Timer::RunAgain { tab } => Timer::RunAgain { tab },
+            Timer::Retry { tab, session } => Timer::Retry { tab, session },
+            Timer::Type { tab } => Timer::Type { tab },
+            Timer::Poll => Timer::Poll,
+        };
+        let frozen = Frozen {
+            format: FORMAT,
+            listener: self.sockets.listener.as_raw_fd(),
+            questions: self.sockets.questions.as_raw_fd(),
+            lock: self.sockets.lock.as_raw_fd(),
+            tabs: tabs.collect(),
+            selected: self.selected,
+            kept: self.kept.iter().copied().collect(),
+            retries: self.retries.iter().map(|(k, v)| (*k, *v)).collect(),
+            failures: self.failures.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            diary_changes: self.diary_changes,
+            last_entry: self.last_entry,
+            checked: self.checked,
+            settled: self.settled,
+            dark: self.dark,
+            last_number: self.last_number,
+            timers: self.timers.iter().map(|(at, t)| (left(*at), timer(t))).collect(),
+        };
+        handover::write(&frozen, &blobs)
+    }
+
+    fn thaw(&mut self, frozen: Frozen, blobs: &Blobs) {
+        for t in frozen.tabs {
+            let tx = self.tx.clone();
+            let number = t.session_number;
+            let session = Session::resume(t.id, t.session, blobs, move |note| {
+                let _ = tx.send(Message::Note(number, note));
+            });
+            let session = match session {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("terminal {} was lost: {error}", t.id);
+                    continue;
+                }
+            };
+            let received = session.received();
+            self.tabs.push(Tab {
+                id: t.id,
+                session,
+                session_number: number,
+                size: Size { cols: t.size.0.max(2), lines: t.size.1.max(1) },
+                status: t.status.unwrap_or(Status::Idle),
+                serial: t.serial,
+                command: t.command,
+                current: t.current,
+                custom_name: t.custom_name,
+                stops: t.stops,
+                restarting: t.restarting,
+                saved: t.saved,
+                started: ago(t.started),
+                used: t.used,
+                folder: t.folder,
+                hidden: t.hidden,
+                project: t.project,
+                asking: Asking {
+                    called: t.called,
+                    question: t.question,
+                    received,
+                    blocked: t.blocked,
+                    told: t.told,
+                    ..Default::default()
+                },
+                program: Program {
+                    records: t.records,
+                    speaks: t.speaks,
+                    seen: t.seen,
+                    told: t.outcome_told,
+                    ..Default::default()
+                },
+                draft: t.draft.map(|(id, started, command, folder)| Draft {
+                    id,
+                    started: ago(started),
+                    command,
+                    folder,
+                }),
+                text: t.text,
+                ports: t.ports,
+                secret: t.secret,
+                reopened: t.reopened,
+            });
+        }
+        self.selected = frozen.selected;
+        self.kept = frozen.kept.into_iter().collect();
+        self.retries = frozen.retries.into_iter().collect();
+        self.failures = frozen.failures.into_iter().collect();
+        self.diary_changes = frozen.diary_changes;
+        self.last_entry = frozen.last_entry;
+        self.checked = frozen.checked;
+        self.settled = frozen.settled;
+        self.dark = frozen.dark;
+        self.last_number = frozen.last_number;
+        let timers = frozen.timers.into_iter().filter(|t| !matches!(t.1, Timer::Poll));
+        let now = Instant::now();
+        self.timers.extend(timers.map(|(left, timer)| (now + Duration::from_millis(left), timer)));
+    }
+
+    // ---- Opening terminals again -----------------------------------------
+
+    fn store_terminals(&mut self) {
+        self.stored = Instant::now();
+        if !self.saved.reopen {
+            return;
+        }
+        let keep_text = self.saved.diary_days > 0;
+        // Saved commands have their own ways to start again.
+        let worth = |t: &&Tab| t.saved.is_none() && t.used;
+        let terminals = self.tabs.iter().filter(worth).map(|t| {
+            let running = t.draft.as_ref().filter(|_| t.running()).map(|d| d.command.clone());
+            let terminal = Terminal {
+                id: t.id,
+                name: t.custom_name.clone(),
+                command: t.command.clone(),
+                running: running.or_else(|| t.reopened.as_ref()?.running.clone()),
+                // At logout its shell may be gone already.
+                folder: t.session.cwd().or_else(|| self.store.folder(t.id)).or(t.folder.clone()),
+                project: t.project,
+            };
+            // Without the hook there is no telling what was meant to be hidden.
+            let kept = keep_text && !t.secret && t.session.hook == Hook::Working;
+            let version = if t.reopened.is_some() { 0 } else { t.session.received() };
+            (terminal, kept.then_some(version))
+        });
+        let text = |id: u64| {
+            let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return Vec::new() };
+            // As it was, or each time there would be one more empty prompt.
+            tab.reopened.as_ref().map_or_else(|| tab.session.contents(), |r| r.text.clone())
+        };
+        if let Err(error) = self.store.save(self.selected, terminals.collect(), text) {
+            eprintln!("could not remember the terminals: {error}");
+        }
+    }
+
+    /// The terminals of the last time, each with what it showed.
+    fn reopen(&mut self) {
+        if !self.saved.reopen {
+            return;
+        }
+        let list = self.store.load();
+        let when = schedule::past(list.at, schedule::now());
+        for old in list.terminals {
+            let folder = old.folder.filter(|f| f.is_dir()).unwrap_or_else(home);
+            let text = self.store.text(old.id);
+            let mut before = text.clone();
+            if !text.is_empty() {
+                before.extend(format!("\x1b[0m\r\n\x1b[2m── Restored from {when} ──\x1b[0m\r\n").bytes());
+            }
+            let project = self.known(old.project);
+            let Some(id) = self.open_after(&before, folder, None, project, true) else { continue };
+            if list.selected == Some(old.id) {
+                self.selected = Some(id);
+            }
+            if let Some(tab) = self.tab(id) {
+                tab.used = true;
+                tab.custom_name = old.name;
+                tab.command = old.command;
+                tab.reopened = Some(Reopened { text, running: old.running.clone() });
+            }
+            if let Some(command) = old.running {
+                self.type_later(id, command, false);
+            }
+        }
+        self.select = None;
+    }
+
     fn serve(&mut self, rx: Receiver<Message>) {
         while !self.quit {
             let next = self.timers.iter().map(|(at, _)| *at).min();
@@ -419,6 +867,9 @@ impl Daemon {
                 self.elapsed(timer);
             }
             self.send_state();
+            if std::mem::take(&mut self.update) {
+                self.become_new(&rx);
+            }
         }
     }
 
@@ -480,6 +931,7 @@ impl Daemon {
             next: self.scheduled().filter_map(|(id, at)| Some((id, at?.max(self.settled)))).collect(),
             diary_days: self.saved.diary_days,
             diary: self.diary_changes,
+            reopen: self.saved.reopen,
         }
     }
 
@@ -522,6 +974,17 @@ impl Daemon {
                 if let Some(index) = tab {
                     self.note(index, note);
                 }
+            }
+            Message::Ask(Ask::Update, answer) => {
+                let _ = answer.send(match (self.update_problem.take(), handover::is_replaced()) {
+                    (Some(text), _) => Answer::Problem { text },
+                    (_, Ok(false)) => Answer::Already,
+                    (_, Ok(true)) => {
+                        (self.update, self.asked) = (true, true);
+                        Answer::Done
+                    }
+                    (_, Err(error)) => Answer::Problem { text: error.to_string() },
+                });
             }
             Message::Ask(ask, answer) => {
                 let _ = answer.send(self.answer(ask));
@@ -677,10 +1140,33 @@ impl Daemon {
                 let result = self.saved.set_diary_days(days);
                 self.report(result);
                 self.diary.keep(days);
+                self.store_terminals();
             }
+            Request::Reopen { on } => {
+                let result = self.saved.set_reopen(on);
+                self.report(result);
+                if on {
+                    self.store_terminals();
+                } else if let Err(error) = self.store.forget() {
+                    self.problem(format!("Could not delete what was kept: {error}"));
+                }
+            }
+            Request::Update => self.update = !self.update_failed,
             Request::Seen { id } => {
                 if let Some(tab) = self.tab(id) {
                     tab.program.seen = true;
+                }
+            }
+            Request::StartProject { project } => {
+                for (id, name) in self.together(project) {
+                    if let Answer::Problem { text } = self.answer(Ask::Start { command: id }) {
+                        self.problem(format!("“{name}”: {text}"));
+                    }
+                }
+            }
+            Request::StopProject { project } => {
+                for (id, _) in self.together(project) {
+                    self.answer(Ask::Stop { command: id });
                 }
             }
             Request::Shutdown => self.finish(),
@@ -691,6 +1177,7 @@ impl Daemon {
     fn answer(&mut self, ask: Ask) -> Answer {
         let problem = |text: String| Answer::Problem { text };
         let command = match ask {
+            Ask::Update => return Answer::Already,
             Ask::State => return Answer::State(Box::new(self.state())),
             Ask::Run { folder, project, command } => {
                 if !folder.is_dir() {
@@ -745,6 +1232,12 @@ impl Daemon {
         }
     }
 
+    /// Commands that start and stop along with a project: id and name.
+    fn together(&self, project: Option<u64>) -> Vec<(u64, String)> {
+        let all = self.saved.commands.iter().filter(|c| c.with_project && c.project == project);
+        all.map(|c| (c.id, c.name().to_owned())).collect()
+    }
+
     /// Write something at the first prompt of a new terminal.
     fn type_later(&mut self, id: u64, text: String, run: bool) {
         let Some(tab) = self.tab(id) else { return };
@@ -757,6 +1250,7 @@ impl Daemon {
     }
 
     fn finish(&mut self) {
+        self.store_terminals();
         for index in 0..self.tabs.len() {
             self.record(index, None, false);
         }
@@ -824,6 +1318,10 @@ impl Daemon {
                 }
                 self.close_unused();
                 self.start_scheduled();
+                self.update_ports();
+                if self.stored.elapsed() >= SAVE_EVERY {
+                    self.store_terminals();
+                }
                 self.after(POLL, Timer::Poll);
             }
         }
@@ -900,10 +1398,11 @@ impl Daemon {
         folder: &Path,
         command: Option<&str>,
         size: Size,
+        before: &[u8],
     ) -> io::Result<(Session, u64)> {
         let number = self.number();
         let tx = self.tx.clone();
-        let session = Session::spawn(&session::user_shell(), tab, folder, command, size, move |note| {
+        let session = Session::spawn_after(before, &session::user_shell(), tab, folder, command, size, move |note| {
             let _ = tx.send(Message::Note(number, note));
         })?;
         Ok((session, number))
@@ -915,12 +1414,24 @@ impl Daemon {
     }
 
     fn open(&mut self, folder: PathBuf, saved: Option<Command>, project: Option<u64>, show: bool) -> Option<u64> {
+        self.open_after(b"", folder, saved, project, show)
+    }
+
+    /// With something on the screen already.
+    fn open_after(
+        &mut self,
+        before: &[u8],
+        folder: PathBuf,
+        saved: Option<Command>,
+        project: Option<u64>,
+        show: bool,
+    ) -> Option<u64> {
         let id = self.number();
         // Most likely the window will show it as large as the others.
         let size = self.selected.and_then(|s| self.tab(s)).map(|t| t.size);
         let size = size.unwrap_or(Size { cols: 80, lines: 24 });
         let command = saved.as_ref().map(|s| s.command.clone());
-        let (session, session_number) = match self.spawn(id, &folder, command.as_deref(), size) {
+        let (session, session_number) = match self.spawn(id, &folder, command.as_deref(), size, before) {
             Ok(spawned) => spawned,
             Err(error) => {
                 self.problem(format!("Could not open the terminal: {error}"));
@@ -950,6 +1461,9 @@ impl Daemon {
             program: Program::default(),
             draft,
             text: None,
+            ports: Vec::new(),
+            secret: false,
+            reopened: None,
         });
         if show {
             self.select = Some(id);
@@ -1023,6 +1537,8 @@ impl Daemon {
         let draft = recorded.map(|c| self.draft(c, folder));
         let tab = &mut self.tabs[index];
         tab.draft = draft;
+        tab.secret |= command.is_none();
+        tab.reopened = None;
         tab.serial += 1;
         tab.used = true;
         tab.stops = 0;
@@ -1065,8 +1581,50 @@ impl Daemon {
             self.after(PROMPT_DELAY, Timer::RunAgain { tab: id });
         } else if failed {
             let title = format!("“{}” failed", tab.name());
-            self.notice(title, format!("Exit code {status}"), Some(id));
+            let port = self.busy_port(index);
+            let reason = port.unwrap_or_else(|| format!("Exit code {status}"));
+            self.notice(title, reason, Some(id));
         }
+    }
+
+    fn update_ports(&mut self) {
+        if self.ports.update(self.tabs.iter().map(|t| t.session.shell_pid).collect()) {
+            for tab in &mut self.tabs {
+                tab.ports = self.ports.of(tab.session.shell_pid);
+            }
+        }
+    }
+
+    /// Who has the port that the command of this terminal wanted, if it failed for that.
+    fn busy_port(&self, index: usize) -> Option<String> {
+        let tab = &self.tabs[index];
+        let output = tab.session.tail(40);
+        let (output, command) = match &tab.saved {
+            Some(saved) => (output.as_str(), saved.command.as_str()),
+            None => {
+                // What earlier commands printed is not about this one.
+                let command = tab.current.as_deref()?;
+                let first = command.lines().next().filter(|l| !l.is_empty())?;
+                (&output[output.rfind(first)? + first.len()..], command)
+            }
+        };
+        let port = ports::busy(output, command)?;
+        let roots: Vec<_> = self.tabs.iter().map(|t| t.session.shell_pid).collect();
+        let who = match ports::holder(port, &roots) {
+            Holder::Terminal(root) if root == tab.session.shell_pid => {
+                "a program started in the same terminal".to_owned()
+            }
+            Holder::Terminal(root) => {
+                let other = self.tabs.iter().find(|t| t.session.shell_pid == root)?;
+                let project = other.saved.as_ref().map_or(other.project, |s| s.project);
+                let project = self.saved.projects.iter().find(|p| Some(p.id) == project);
+                let place = project.map(|p| format!(", in {}", p.name)).unwrap_or_default();
+                format!("“{}”{place}", other.name())
+            }
+            Holder::Program(name) => format!("{name}, outside Covo"),
+            Holder::Unknown => "a program of the system or of another user".to_owned(),
+        };
+        Some(format!("Port {port} is already used by {who}"))
     }
 
     /// Shells without the hook: we only know whether something is running.
@@ -1317,7 +1875,7 @@ impl Daemon {
         let Some(tab) = self.tab(id) else { return };
         let (Some(command), size) = (tab.saved.clone(), tab.size) else { return };
         let spawned = self.folder_of(&command).and_then(|folder| {
-            self.spawn(id, &folder, Some(&command.command), size)
+            self.spawn(id, &folder, Some(&command.command), size, b"")
                 .map_err(|e| self.problem(format!("“{}”: {e}", command.name())))
                 .ok()
         });
@@ -1342,6 +1900,7 @@ impl Daemon {
         tab.asking = Asking::default();
         tab.program = Program::default();
         tab.draft = Some(draft);
+        tab.ports.clear();
     }
 
     /// The command of a one-command terminal ended: so does the terminal.
@@ -1375,6 +1934,10 @@ impl Daemon {
         if status != 0 && !wanted {
             let reason =
                 if tail.is_empty() { format!("Exit code {status}") } else { tail };
+            let reason = match self.busy_port(index) {
+                Some(port) => format!("{port}\n{reason}"),
+                None => reason,
+            };
             if !kept {
                 self.notice(format!("“{}” failed", command.name()), reason.clone(), None);
             } else if retries + 1 == NOTIFY_AFTER {

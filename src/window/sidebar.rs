@@ -3,6 +3,8 @@
 
 use std::mem::discriminant;
 
+use covo_core::ports::{self, is_web};
+
 use super::*;
 
 /// What a row stands for.
@@ -56,6 +58,7 @@ struct CommandLook {
     next: Option<i64>,
     kept: bool,
     failure: Option<String>,
+    ports: Vec<u16>,
 }
 
 pub(super) struct Row {
@@ -135,6 +138,68 @@ impl Selector {
             .build();
         Self { button, list, name, dot, edit }
     }
+}
+
+/// Starts and stops the commands that go with the project in view.
+pub(super) struct Together {
+    pub start: gtk::Button,
+    pub stop: gtk::Button,
+}
+
+impl Together {
+    pub(super) fn new() -> Self {
+        let button = |icon: &str, action: &str| {
+            gtk::Button::builder()
+                .icon_name(icon)
+                .action_name(action)
+                .visible(false)
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "circular", "small"])
+                .build()
+        };
+        Self {
+            start: button("media-playback-start-symbolic", "win.start-project"),
+            stop: button("media-playback-stop-symbolic", "win.stop-project"),
+        }
+    }
+
+    fn update(&self, state: &State, project: Option<u64>) {
+        let names = |open: bool| -> Vec<_> {
+            state.together(project).filter(|c| c.1 == open).map(|c| c.0.name()).collect()
+        };
+        for (button, verb, names) in
+            [(&self.start, "Start", names(false)), (&self.stop, "Stop", names(true))]
+        {
+            button.set_visible(!names.is_empty());
+            button.set_tooltip_text(Some(&format!("{verb} with the project:\n{}", names.join("\n"))));
+        }
+    }
+}
+
+/// Tells the first port that a program listens on, and opens it.
+pub(super) fn port_button() -> gtk::Button {
+    gtk::Button::builder()
+        .action_name("win.open-port")
+        .action_target(&0u64.to_variant())
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .css_classes(["flat", "port", "caption", "numeric"])
+        .build()
+}
+
+pub(super) fn set_ports(button: &gtk::Button, ports: &[u16]) {
+    button.set_visible(!ports.is_empty());
+    let Some(first) = ports.first() else { return };
+    let more = if ports.len() > 1 { "+" } else { "" };
+    button.set_label(&format!(":{first}{more}"));
+    button.set_action_target_value(Some(&u64::from(*first).to_variant()));
+    let verb = if is_web(*first) { "Open" } else { "Copy" };
+    let mut tooltip = format!("{verb} localhost:{first}");
+    if ports.len() > 1 {
+        let others: Vec<_> = ports[1..].iter().map(u16::to_string).collect();
+        tooltip.push_str(&format!("\nAlso {}: right click the row", others.join(", ")));
+    }
+    button.set_tooltip_text(Some(&tooltip));
 }
 
 pub(super) fn new_list() -> gtk::ListBox {
@@ -235,6 +300,8 @@ impl Covo {
             }
         });
         action("open-beside", |c, id| c.open_beside(id));
+        action("open-port", |c, port| c.open_port(port as u16));
+        action("copy-port", |c, port| c.copy_port(port as u16));
         action("close-tab", |c, id| {
             if let Some(tab) = c.tab(id) {
                 c.ask_close(&tab);
@@ -242,6 +309,19 @@ impl Covo {
         });
         action("edit-command", |c, id| c.edit_saved(id));
         action("command-history", |c, id| c.show_history(Some(id)));
+        for (name, start) in [("start-project", true), ("stop-project", false)] {
+            let action = gio::SimpleAction::new(name, None);
+            let covo = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                let Some(covo) = covo.upgrade() else { return };
+                let project = covo.project.get();
+                covo.request(match start {
+                    true => Request::StartProject { project },
+                    false => Request::StopProject { project },
+                });
+            });
+            self.window.add_action(&action);
+        }
         let types = glib::VariantTy::new("(btt)").expect("it is a valid type");
         let move_to = gio::SimpleAction::new("move-to", Some(types));
         let covo = Rc::downgrade(self);
@@ -256,6 +336,28 @@ impl Covo {
             });
         });
         self.window.add_action(&move_to);
+    }
+
+    pub(super) fn open_port(&self, port: u16) {
+        if !is_web(port) {
+            return self.copy_port(port);
+        }
+        let toasts = self.toasts.clone();
+        gtk::UriLauncher::new(&ports::address(port)).launch(
+            Some(&self.window),
+            gio::Cancellable::NONE,
+            move |result| {
+                if let Err(error) = result {
+                    toasts.add_toast(adw::Toast::new(&format!("Could not open the port: {error}")));
+                }
+            },
+        );
+    }
+
+    fn copy_port(&self, port: u16) {
+        let address = format!("localhost:{port}");
+        self.window.clipboard().set_text(&address);
+        self.toast(&format!("Copied {address}"));
     }
 
     pub(super) fn project_named(&self, id: Option<u64>) -> Option<Project> {
@@ -337,6 +439,7 @@ impl Covo {
             }
         }
         self.update_selector(&state);
+        self.together.update(&state, project);
         self.mark_current();
     }
 
@@ -407,20 +510,27 @@ impl Covo {
     }
 
     fn command_row(self: &Rc<Self>, look: &CommandLook) -> gtk::ListBoxRow {
-        let CommandLook { command, status, asking, outcome, next, kept, failure } = look;
+        let CommandLook { command, status, asking, outcome, next, kept, failure, ports } = look;
         let (id, kept) = (command.id, *kept);
         let waiting = *status == Some(Status::Waiting);
         let running = status.is_some() && !waiting;
-        let icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
-        icon.set_margin_start(2);
-        icon.add_css_class(match (running, failure) {
-            _ if waiting => "warning",
-            _ if asking.is_some() => "accent",
-            _ if outcome.as_ref().is_some_and(|o| o.failed) => "error",
-            (true, _) => "success",
-            (_, Some(_)) => "error",
-            _ => "dim-label",
-        });
+        let health = match outcome {
+            _ if waiting => Some(Health::Waiting),
+            _ if asking.is_some() => Some(Health::Asking),
+            Some(outcome) => Some(if outcome.failed { Health::Failed } else { Health::Done }),
+            None if running => Some(Health::Running),
+            None => failure.as_ref().map(|_| Health::Failed),
+        };
+        let dot = dot();
+        set_state(&dot, health);
+        let lead = gtk::Overlay::builder().child(&dot).margin_start(4).css_classes(["lead"]).build();
+        if status.is_none() {
+            // With the pointer on the row, what a click does.
+            let start = gtk::Image::from_icon_name("media-playback-start-symbolic");
+            start.set_pixel_size(12);
+            lead.add_overlay(&start);
+            lead.add_css_class("startable");
+        }
         let label = gtk::Label::builder()
             .label(command.name())
             .xalign(0.)
@@ -429,7 +539,7 @@ impl Covo {
             .build();
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         content.add_css_class("terminal-row");
-        content.append(&icon);
+        content.append(&lead);
         content.append(&label);
         let next = next.map(|at| schedule::moment(at, schedule::now()));
         if let Some(next) = next.as_ref().filter(|_| !running) {
@@ -437,12 +547,19 @@ impl Covo {
             time.set_css_classes(&["caption", "dim-label", "numeric"]);
             content.append(&time);
         }
-        content.append(&self.edit_button(id));
+        let port = port_button();
+        set_ports(&port, ports);
+        content.append(&port);
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tools.append(&self.edit_button(id));
         if command.keep_alive && (kept || running) {
             let keep = self.keep_button(id);
             show_kept(&keep, kept);
-            content.append(&keep);
+            // Only what is out of the ordinary is always in sight.
+            keep.add_css_class(if kept { "close" } else { "paused" });
+            tools.append(&keep);
         }
+        content.append(&tools);
         let state = match (running, failure) {
             (_, reason) if waiting => {
                 format!("Stopped, restarting soon\n{}", reason.clone().unwrap_or_default())
@@ -496,7 +613,7 @@ impl Covo {
     fn keep_button(self: &Rc<Self>, id: u64) -> gtk::Button {
         let keep = gtk::Button::builder()
             .valign(gtk::Align::Center)
-            .css_classes(["flat", "circular", "keep"])
+            .css_classes(["flat", "circular"])
             .build();
         let covo = Rc::downgrade(self);
         keep.connect_clicked(move |_| {
@@ -673,11 +790,30 @@ impl Covo {
                 menu.append_section(None, &self.move_menu(entry));
             }
         };
+        let add_ports = |tab: Option<&Rc<Tab>>| {
+            let section = gio::Menu::new();
+            let ports = tab.map(|t| t.info().ports.clone()).unwrap_or_default();
+            for port in ports.into_iter().take(5) {
+                let mut items = vec![("Copy", "win.copy-port")];
+                if is_web(port) {
+                    items.insert(0, ("Open", "win.open-port"));
+                }
+                for (verb, action) in items {
+                    let item = gio::MenuItem::new(Some(&format!("{verb} localhost:{port}")), None);
+                    item.set_action_and_target_value(Some(action), Some(&u64::from(port).to_variant()));
+                    section.append_item(&item);
+                }
+            }
+            if section.n_items() > 0 {
+                menu.append_section(None, &section);
+            }
+        };
         match entry {
             Entry::Tab(id) => {
                 add("Open beside", "win.open-beside", id);
                 add("Rename…", "win.rename-tab", id);
                 add("Close", "win.close-tab", id);
+                add_ports(self.tab(id).as_ref());
                 add_moving();
             }
             Entry::Command(id) => {
@@ -688,6 +824,7 @@ impl Covo {
                 }
                 add("Edit…", "win.edit-command", id);
                 add("History…", "win.command-history", id);
+                add_ports(tabs.iter().find(|t| t.info().saved == Some(id)));
                 add_moving();
             }
             Entry::Project(_) => (),
@@ -943,6 +1080,7 @@ fn wanted_rows(state: &State, current: Option<u64>) -> Vec<(Entry, Look)> {
             next: state.next.iter().find(|n| n.0 == command.id).map(|n| n.1),
             kept: state.kept.contains(&command.id),
             failure: state.failure(command.id).map(str::to_owned),
+            ports: tab.map(|t| t.ports.clone()).unwrap_or_default(),
         };
         rows.push((Entry::Command(command.id), Look::Command(look)));
     }
@@ -1014,6 +1152,8 @@ mod tests {
             project,
             asking: None,
             outcome: None,
+            ports: Vec::new(),
+            root: 0,
         }
     }
 

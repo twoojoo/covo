@@ -9,10 +9,11 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
 
@@ -21,10 +22,12 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
+use serde::{Deserialize, Serialize};
 
 use crate::asking::{self, Quiet};
-use crate::diary::Capture;
-use crate::dump::{BELL, RESET, Unfinished, dump};
+use crate::diary::{Capture, FrozenCapture};
+use crate::dump::{BELL, RESET, Unfinished, contents, dump};
+use crate::handover::{self, Blobs, Place};
 use crate::proto::{self, OUTPUT, Reply, SCREEN, Size};
 use crate::status::{self, Heard, decode_base64};
 
@@ -141,6 +144,13 @@ impl Client {
         !wait.timed_out()
     }
 
+    /// Give it a moment to receive the last messages.
+    pub fn flush(&self) {
+        let queue = self.queue.lock().unwrap();
+        let busy = |q: &mut Queue| q.bytes > 0 && !q.closed;
+        let _ = self.changed.wait_timeout_while(queue, PATIENCE, busy);
+    }
+
     fn set_lagging(&self) {
         self.queue.lock().unwrap().lagging = true;
         self.changed.notify_all();
@@ -152,6 +162,11 @@ impl Client {
         queue.frames.clear();
         self.changed.notify_all();
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Nothing more can be sent to us, but what was already is still read.
+    pub fn stop_listening(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Read);
     }
 
     fn is_closed(&self) -> bool {
@@ -193,6 +208,15 @@ pub enum Hook {
     Working,
 }
 
+type Notify = Arc<dyn Fn(Note) + Send + Sync>;
+
+/// Held while exit statuses must stay where the next program can ask for them.
+static EXITS: Mutex<()> = Mutex::new(());
+
+pub fn hold_exits() -> MutexGuard<'static, ()> {
+    EXITS.lock().unwrap()
+}
+
 pub struct Session {
     /// Terminal id, as the window knows it.
     tab: u64,
@@ -200,17 +224,99 @@ pub struct Session {
     pub hook: Hook,
     /// Runs one command: there is no prompt to protect from signals.
     one_shot: bool,
+    token: String,
     screen: Arc<Mutex<Screen>>,
     master: Arc<OwnedFd>,
-    input: Sender<Vec<u8>>,
-    signal: UnixStream,
+    /// Exit status, once it ended.
+    exit: Arc<OnceLock<i32>>,
+    /// Writing to the first wakes who reads the output, from the second.
+    wake: (UnixStream, UnixStream),
     closed: Arc<AtomicBool>,
-    ended: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    notify: Notify,
+    /// Missing while paused: then it gathers in `unsent`.
+    input: Option<Sender<Vec<u8>>>,
+    unsent: Mutex<Vec<u8>>,
+    reader: Option<JoinHandle<()>>,
+    /// The end was told already, and must not be again.
+    told: Arc<AtomicBool>,
+    /// Gives back what it could not write.
+    writer: Option<JoinHandle<Vec<u8>>>,
+}
+
+/// A session on its way to another program.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Frozen {
+    pid: i32,
+    pub master: RawFd,
+    hook: u8,
+    one_shot: bool,
+    token: String,
+    exit: Option<i32>,
+    told: bool,
+    cols: usize,
+    lines: usize,
+    contents: Place,
+    unfinished: Place,
+    received: u64,
+    capture: Option<FrozenCapture>,
+    captured: Vec<FrozenCapture>,
+    unsent: Place,
+}
+
+impl Frozen {
+    /// Whether this version can make sense of it.
+    pub fn check(&self, blobs: &Blobs) -> bool {
+        let notify: Notify = Arc::new(|_| ());
+        self.master > 2 && self.pid > 0 && Screen::thaw(self, blobs, &notify).term.columns() == self.cols
+    }
+}
+
+impl Screen {
+    fn new(size: Size, notify: &Notify) -> Self {
+        Self {
+            term: Term::new(Config::default(), &size, Proxy(notify.clone())),
+            parser: Processor::new(),
+            unfinished: Unfinished::default(),
+            watcher: None,
+            stale: false,
+            received: 0,
+            capture: None,
+            captured: VecDeque::new(),
+        }
+    }
+
+    fn thaw(frozen: &Frozen, blobs: &Blobs, notify: &Notify) -> Self {
+        let size = Size { cols: frozen.cols.max(2), lines: frozen.lines.max(1) };
+        let mut screen = Self::new(size, notify);
+        for place in [frozen.contents, frozen.unfinished] {
+            screen.parser.advance(&mut screen.term, blobs.get(place));
+            screen.unfinished.feed(blobs.get(place));
+        }
+        screen.received = frozen.received;
+        screen.capture = frozen.capture.as_ref().map(|c| Capture::thaw(c, blobs));
+        screen.captured = frozen.captured.iter().map(|c| Capture::thaw(c, blobs)).collect();
+        screen
+    }
 }
 
 impl Session {
     /// Start an interactive shell, or one that runs a single command and ends.
     pub fn spawn(
+        shell: &Path,
+        tab: u64,
+        folder: &Path,
+        command: Option<&str>,
+        size: Size,
+        notify: impl Fn(Note) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_after(b"", shell, tab, folder, command, size, notify)
+    }
+
+    /// With something on the screen already.
+    pub fn spawn_after(
+        before: &[u8],
         shell: &Path,
         tab: u64,
         folder: &Path,
@@ -261,69 +367,200 @@ impl Session {
                 Ok(())
             });
         }
-        let mut child = builder.spawn()?;
+        let shell_pid = builder.spawn()?.id() as i32;
         // It holds the terminal's other end, which must close with the process.
         drop(builder);
-        let shell_pid = child.id() as i32;
 
-        let notify: Arc<dyn Fn(Note) + Send + Sync> = Arc::new(notify);
-        let screen = Arc::new(Mutex::new(Screen {
-            term: Term::new(Config::default(), &size, Proxy(notify.clone())),
-            parser: Processor::new(),
-            unfinished: Unfinished::default(),
-            watcher: None,
-            stale: false,
-            received: 0,
-            capture: command.is_some().then(Capture::default),
-            captured: VecDeque::new(),
-        }));
-        let master = Arc::new(master);
-        let closed = Arc::new(AtomicBool::new(false));
-        let ended = Arc::new(AtomicBool::new(false));
-        let (signal, wake) = UnixStream::pair()?;
-
-        let status = Arc::new(AtomicI32::new(0));
-        thread::spawn({
-            let (status, ended, mut signal) = (status.clone(), ended.clone(), signal.try_clone()?);
-            move || {
-                let code = child.wait().ok().and_then(|s| s.code().or(s.signal().map(|n| 128 + n)));
-                status.store(code.unwrap_or(0), Ordering::Release);
-                ended.store(true, Ordering::Release);
-                let _ = signal.write_all(b"x");
-            }
-        });
-        thread::spawn({
-            let (master, screen, closed) = (master.clone(), screen.clone(), closed.clone());
-            move || {
-                read_output(tab, &master, wake, &screen, &closed, &token, &*notify);
-                drop(master);
-                if !closed.load(Ordering::Acquire) {
-                    notify(Note::Exited(status.load(Ordering::Acquire)));
-                }
-            }
-        });
-        let (input, typed) = mpsc::channel::<Vec<u8>>();
-        thread::spawn({
-            let (master, closed) = (master.clone(), closed.clone());
-            move || {
-                for bytes in typed {
-                    write_input(&master, &bytes, &closed);
-                }
-            }
-        });
-
-        Ok(Self {
+        let notify: Notify = Arc::new(notify);
+        let mut screen = Screen::new(size, &notify);
+        screen.parser.advance(&mut screen.term, before);
+        screen.capture = command.is_some().then(Capture::default);
+        let mut session = Self {
             tab,
             shell_pid,
             hook: if hooked { Hook::Expected(Instant::now()) } else { Hook::None },
             one_shot: command.is_some(),
-            screen,
-            master,
-            input,
-            signal,
-            closed,
-            ended,
-        })
+            token,
+            screen: Arc::new(Mutex::new(screen)),
+            master: Arc::new(master),
+            exit: Arc::default(),
+            wake: UnixStream::pair()?,
+            closed: Arc::default(),
+            paused: Arc::default(),
+            notify,
+            input: None,
+            unsent: Mutex::default(),
+            reader: None,
+            told: Arc::default(),
+            writer: None,
+        };
+        session.wait_exit()?;
+        session.go_on()?;
+        Ok(session)
+    }
+
+    /// Learn when the process ends, and how.
+    fn wait_exit(&self) -> io::Result<()> {
+        let (pid, exit, mut signal) = (self.shell_pid, self.exit.clone(), self.wake.0.try_clone()?);
+        thread::spawn(move || {
+            let code = unsafe {
+                let mut info = std::mem::zeroed();
+                let flags = libc::WEXITED | libc::WNOWAIT;
+                while libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) < 0
+                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                {}
+                // From here on, whoever takes over could not ask for it any more.
+                let _held = EXITS.lock().unwrap();
+                let mut status = 0;
+                let code = if libc::waitpid(pid, &mut status, 0) == pid {
+                    let status = ExitStatus::from_raw(status);
+                    status.code().or(status.signal().map(|n| 128 + n)).unwrap_or(0)
+                } else {
+                    0
+                };
+                let _ = exit.set(code);
+                code
+            };
+            let _ = signal.write_all(&[code as u8]);
+        });
+        Ok(())
+    }
+
+    /// Start moving data between the terminal and the rest, or start again after a pause.
+    pub fn go_on(&mut self) -> io::Result<()> {
+        if self.reader.is_some() {
+            return Ok(());
+        }
+        self.paused.store(false, Ordering::Release);
+        let wake = self.wake.1.try_clone()?;
+        let (tab, token, master) = (self.tab, self.token.clone(), self.master.clone());
+        let (screen, exit, notify) = (self.screen.clone(), self.exit.clone(), self.notify.clone());
+        let (closed, paused) = (self.closed.clone(), self.paused.clone());
+        let told = self.told.clone();
+        self.reader = Some(thread::spawn(move || {
+            let stop = || closed.load(Ordering::Acquire) || paused.load(Ordering::Acquire);
+            if told.load(Ordering::Acquire) {
+                return;
+            }
+            read_output(tab, &master, wake, &screen, &exit, &stop, &token, &*notify);
+            drop(master);
+            if !stop() {
+                told.store(true, Ordering::Release);
+                notify(Note::Exited(exit.get().copied().unwrap_or(0)));
+            }
+        }));
+        let (input, typed) = mpsc::channel::<Vec<u8>>();
+        let unsent = std::mem::take(&mut *self.unsent.lock().unwrap());
+        if !unsent.is_empty() {
+            let _ = input.send(unsent);
+        }
+        self.input = Some(input);
+        let (master, closed, paused) = (self.master.clone(), self.closed.clone(), self.paused.clone());
+        self.writer = Some(thread::spawn(move || {
+            let stop = || closed.load(Ordering::Acquire) || paused.load(Ordering::Acquire);
+            let mut unsent = Vec::new();
+            for bytes in typed {
+                let sent = if unsent.is_empty() { write_input(&master, &bytes, &stop) } else { 0 };
+                unsent.extend_from_slice(&bytes[sent..]);
+            }
+            unsent
+        }));
+        Ok(())
+    }
+
+    /// Stop between two pieces of output. The program goes on until it fills the terminal's
+    /// own buffer, and what is written meanwhile waits. False if it was paused already.
+    pub fn pause(&mut self) -> bool {
+        let Some(reader) = self.reader.take() else { return false };
+        self.paused.store(true, Ordering::Release);
+        let _ = (&self.wake.0).write_all(b"p");
+        let _ = reader.join();
+        self.input = None;
+        if let Some(unsent) = self.writer.take().and_then(|w| w.join().ok()) {
+            self.unsent.lock().unwrap().splice(0..0, unsent);
+        }
+        true
+    }
+
+    /// Everything about a paused session, to go on in another program.
+    pub fn freeze(&self, blobs: &mut Blobs) -> Frozen {
+        let mut screen = self.screen();
+        let Screen { term, parser, .. } = &mut *screen;
+        if parser.sync_bytes_count() > 0 {
+            parser.stop_sync(term);
+        }
+        let (cols, lines) = (term.columns(), term.screen_lines());
+        let contents = blobs.put(&dump(term));
+        Frozen {
+            pid: self.shell_pid,
+            master: self.master.as_raw_fd(),
+            hook: match self.hook {
+                Hook::None => 0,
+                Hook::Expected(_) => 1,
+                Hook::Working => 2,
+            },
+            one_shot: self.one_shot,
+            token: self.token.clone(),
+            exit: self.exit.get().copied(),
+            told: self.told.load(Ordering::Acquire),
+            cols,
+            lines,
+            contents,
+            unfinished: blobs.put(screen.unfinished.bytes()),
+            received: screen.received,
+            capture: screen.capture.as_ref().map(|c| c.freeze(blobs)),
+            captured: screen.captured.iter().map(|c| c.freeze(blobs)).collect(),
+            unsent: blobs.put(&self.unsent.lock().unwrap()),
+        }
+    }
+
+    /// Go on with a session of the program that ran before in this process.
+    pub fn resume(
+        tab: u64,
+        frozen: Frozen,
+        blobs: &Blobs,
+        notify: impl Fn(Note) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        handover::keep(frozen.master, false);
+        let master = unsafe { OwnedFd::from_raw_fd(frozen.master) };
+        let notify: Notify = Arc::new(notify);
+        let mut session = Self {
+            tab,
+            shell_pid: frozen.pid,
+            hook: match frozen.hook {
+                0 => Hook::None,
+                1 => Hook::Expected(Instant::now()),
+                _ => Hook::Working,
+            },
+            one_shot: frozen.one_shot,
+            token: frozen.token.clone(),
+            screen: Arc::new(Mutex::new(Screen::thaw(&frozen, blobs, &notify))),
+            master: Arc::new(master),
+            exit: Arc::new(frozen.exit.map(OnceLock::from).unwrap_or_default()),
+            wake: UnixStream::pair()?,
+            closed: Arc::default(),
+            paused: Arc::default(),
+            notify,
+            input: None,
+            unsent: Mutex::new(blobs.get(frozen.unsent).to_vec()),
+            reader: None,
+            told: Arc::new(frozen.told.into()),
+            writer: None,
+        };
+        if frozen.exit.is_none() {
+            session.wait_exit()?;
+        }
+        session.go_on()?;
+        Ok(session)
+    }
+
+    pub fn master_fd(&self) -> RawFd {
+        self.master.as_raw_fd()
+    }
+
+    /// Text and colours of the main screen and its history, to show them again one day.
+    pub fn contents(&self) -> Vec<u8> {
+        contents(&mut self.screen().term)
     }
 
     pub fn screen(&self) -> MutexGuard<'_, Screen> {
@@ -331,7 +568,12 @@ impl Session {
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
-        let _ = self.input.send(bytes.into());
+        match &self.input {
+            Some(input) => {
+                let _ = input.send(bytes.into());
+            }
+            None => self.unsent.lock().unwrap().extend(bytes.into()),
+        }
     }
 
     /// Send the whole screen, then all that follows.
@@ -395,7 +637,7 @@ impl Session {
     /// Process group in the foreground, if it is not the shell itself.
     pub fn foreground(&self) -> Option<i32> {
         // The process is gone: its number may already belong to another one.
-        if self.ended.load(Ordering::Acquire) {
+        if self.exit.get().is_some() {
             return None;
         }
         let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
@@ -418,7 +660,7 @@ impl Session {
     /// What the running program asks, if it stopped to wait for an answer. Only makes sense
     /// once it is quiet.
     pub fn question(&self) -> Option<String> {
-        if self.ended.load(Ordering::Acquire) {
+        if self.exit.get().is_some() {
             return None;
         }
         let master = self.master.as_raw_fd();
@@ -464,7 +706,7 @@ impl Session {
     }
 
     pub fn cwd(&self) -> Option<PathBuf> {
-        if self.ended.load(Ordering::Acquire) {
+        if self.exit.get().is_some() {
             return None;
         }
         fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok()
@@ -491,7 +733,7 @@ impl Session {
         let lines: Vec<_> = text.lines().map(str::trim_end).collect();
         let text = lines.join("\n").trim_end().to_owned();
         // Printed by an interactive bash as it ends.
-        let ended = self.one_shot && self.ended.load(Ordering::Acquire);
+        let ended = self.one_shot && self.exit.get().is_some();
         match text.strip_suffix("exit") {
             Some(rest) if ended && (rest.is_empty() || rest.ends_with('\n')) => {
                 rest.trim_end().to_owned()
@@ -508,10 +750,10 @@ impl Session {
         if let Some(pgrp) = self.foreground() {
             unsafe { libc::kill(-pgrp, libc::SIGHUP) };
         }
-        if !self.ended.load(Ordering::Acquire) {
+        if !self.exit.get().is_some() {
             unsafe { libc::kill(self.shell_pid, libc::SIGHUP) };
         }
-        let _ = (&self.signal).write_all(b"c");
+        let _ = (&self.wake.0).write_all(b"c");
     }
 }
 
@@ -531,13 +773,14 @@ fn watch_fd(fd: RawFd, events: i16) -> libc::pollfd {
     libc::pollfd { fd, events, revents: 0 }
 }
 
-/// Runs until the process ended and its output was read, or the session was closed.
+/// Runs until the process ended and its output was read, or it is told to stop.
 fn read_output(
     tab: u64,
     master: &OwnedFd,
     mut wake: UnixStream,
     screen: &Mutex<Screen>,
-    closed: &AtomicBool,
+    exit: &OnceLock<i32>,
+    stop: &dyn Fn() -> bool,
     token: &str,
     notify: &dyn Fn(Note),
 ) {
@@ -545,7 +788,7 @@ fn read_output(
     let mut fds =
         [watch_fd(master.as_raw_fd(), libc::POLLIN), watch_fd(wake.as_raw_fd(), libc::POLLIN)];
     // Set when the process has ended.
-    let mut deadline: Option<Instant> = None;
+    let mut deadline = exit.get().map(|_| Instant::now() + DRAIN);
     loop {
         let sync = screen.lock().unwrap().parser.sync_timeout().sync_timeout();
         let timeout = match deadline {
@@ -553,7 +796,7 @@ fn read_output(
             None => sync.map(|at| at.saturating_duration_since(Instant::now())),
         };
         let ready = poll(&mut fds, timeout);
-        if closed.load(Ordering::Acquire) {
+        if stop() {
             return;
         }
         if deadline.is_some_and(|at| ready == 0 || Instant::now() > at) {
@@ -565,8 +808,11 @@ fn read_output(
         }
         if fds[1].revents != 0 {
             let _ = wake.read(&mut [0; 8]);
-            fds[1].fd = -1;
-            deadline = Some(Instant::now() + DRAIN);
+            // Otherwise it is what is left of a pause.
+            if exit.get().is_some() {
+                fds[1].fd = -1;
+                deadline = Some(Instant::now() + DRAIN);
+            }
         }
         if fds[0].revents == 0 {
             continue;
@@ -671,12 +917,14 @@ fn read_fd(fd: &OwnedFd, buffer: &mut [u8]) -> io::Result<usize> {
     if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 
-/// A program may never read what is typed: give up when the session closes.
-fn write_input(fd: &OwnedFd, mut bytes: &[u8], closed: &AtomicBool) {
-    while !bytes.is_empty() && !closed.load(Ordering::Acquire) {
-        let n = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+/// A program may never read what is typed: give up when told to. Returns how much it took.
+fn write_input(fd: &OwnedFd, bytes: &[u8], stop: &dyn Fn() -> bool) -> usize {
+    let mut sent = 0;
+    while sent < bytes.len() && !stop() {
+        let rest = &bytes[sent..];
+        let n = unsafe { libc::write(fd.as_raw_fd(), rest.as_ptr().cast(), rest.len()) };
         if n >= 0 {
-            bytes = &bytes[n as usize..];
+            sent += n as usize;
             continue;
         }
         match io::Error::last_os_error().kind() {
@@ -685,9 +933,11 @@ fn write_input(fd: &OwnedFd, mut bytes: &[u8], closed: &AtomicBool) {
                 let mut fds = [watch_fd(fd.as_raw_fd(), libc::POLLOUT)];
                 poll(&mut fds, Some(Duration::from_millis(200)));
             }
-            _ => return,
+            // Nobody will ever read it.
+            _ => return bytes.len(),
         }
     }
+    sent
 }
 
 fn open_pty(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
@@ -860,6 +1110,41 @@ mod tests {
         let start = Instant::now();
         assert_eq!(run("sleep 30 & echo via; exit 0").0, 0);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn goes_on_elsewhere() {
+        let command = "echo first; while read -r line; do echo \"got $line\"; done";
+        let size = Size { cols: 80, lines: 24 };
+        let shell = Path::new("/bin/bash");
+        let mut session = Session::spawn(shell, 1, Path::new("/"), Some(command), size, |_| ()).unwrap();
+        let wait = |session: &Session, text: &str| {
+            let start = Instant::now();
+            while !session.text().contains(text) {
+                assert!(start.elapsed() < Duration::from_secs(10), "no {text}: {}", session.text());
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&session, "first");
+        assert!(session.pause() && !session.pause());
+        session.write(*b"one\r");
+        // Not even what it was echoing is lost.
+        session.go_on().unwrap();
+        wait(&session, "got one");
+        session.pause();
+        session.write(*b"two\r");
+
+        let mut blobs = Blobs::default();
+        let frozen = session.freeze(&mut blobs);
+        assert!(frozen.check(&blobs));
+        let mut frozen: Frozen = serde_json::from_slice(&serde_json::to_vec(&frozen).unwrap()).unwrap();
+        // In the same program each needs its own.
+        frozen.master = unsafe { libc::dup(frozen.master) };
+        std::mem::forget(session);
+        let session = Session::resume(1, frozen, &blobs, |_| ()).unwrap();
+        wait(&session, "got two");
+        let text = session.text();
+        assert!(text.contains("first") && text.matches("got one").count() == 1, "{text}");
     }
 
     /// Those installed here. In the container of scripts/test-shells.sh all must be.

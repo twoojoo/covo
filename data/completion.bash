@@ -12,14 +12,14 @@ _covo() {
             _filedir -d
             return
             ;;
-        --id | --project-id) return ;;
+        --id | --project-id | --limit | -n | --show) return ;;
     esac
     $split && return
     local list=
     case ${words[1]} in
         "$cur")
             if ((cword == 1)); then
-                list=$'cmd\nproject\nrun\nquit\n--help\n--new-tab\n--version'
+                list=$'cmd\nproject\nrun\nports\nhistory\nquit\n--help\n--new-tab\n--version'
                 _filedir -d
             fi
             ;;
@@ -41,7 +41,17 @@ _covo() {
             fi
             ;;
         quit) list=$'--yes\n--help' ;;
-        project | projects | proj) list=$'list\n--json\n--help' ;;
+        port | ports) list=$'--all\n--json\n--help' ;;
+        history) list=$'--project\n--project-id\n--failed\n--limit\n--show\n--json\n--help' ;;
+        project | projects | proj)
+            if [[ $cur == -* ]]; then
+                list=$'--id\n--json\n--help'
+            elif ((cword == 2)); then
+                list=$'list\nstart\nstop'
+            elif ((cword == 3)) && [[ ${words[2]} == @(start|stop) ]]; then
+                list=$(covo --complete project 2> /dev/null)
+            fi
+            ;;
         run)
             local i
             for ((i = 2; i < cword; i++)); do

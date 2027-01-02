@@ -29,6 +29,9 @@ pub struct Command {
     /// Tell the user when it ends well. Failures are told anyway.
     #[serde(default)]
     pub notify: bool,
+    /// Started and stopped along with the others of its project that have this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_project: bool,
     /// Not together with keep alive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
@@ -93,6 +96,9 @@ pub struct Saved {
     /// How many days the diary goes back. Zero is off.
     #[serde(default = "default_diary_days")]
     pub diary_days: u32,
+    /// Open the same terminals again after a logout or a shutdown.
+    #[serde(default = "default_reopen")]
+    pub reopen: bool,
     /// Highest ids ever used: the diary still has what was deleted.
     #[serde(default)]
     last_command: u64,
@@ -110,6 +116,10 @@ fn default_diary_days() -> u32 {
     30
 }
 
+fn default_reopen() -> bool {
+    true
+}
+
 impl Default for Saved {
     fn default() -> Self {
         Self {
@@ -118,6 +128,7 @@ impl Default for Saved {
             folders: Vec::new(),
             close_unused_secs: default_close_unused(),
             diary_days: default_diary_days(),
+            reopen: default_reopen(),
             last_command: 0,
             last_project: 0,
             path: PathBuf::new(),
@@ -264,6 +275,11 @@ impl Saved {
 
     pub fn set_close_unused(&mut self, secs: u32) -> io::Result<()> {
         self.close_unused_secs = secs;
+        self.store()
+    }
+
+    pub fn set_reopen(&mut self, on: bool) -> io::Result<()> {
+        self.reopen = on;
         self.store()
     }
 

@@ -1,21 +1,35 @@
 //! Keeps terminals running whether or not the window is open.
 
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::{fs, io};
 
 use covo_core::saved::{Saved, data_dir};
-use covo_core::{ask, daemon, proto, session};
+use covo_core::daemon::Sockets;
+use covo_core::{ask, daemon, handover, proto, session};
 
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
-        println!("covod {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    match start() {
+    let mut args = std::env::args().skip(1);
+    let result = match args.next().as_deref() {
+        Some("--version") => {
+            println!("covod {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        // These two are for the previous version, when this one takes its place.
+        Some("--check") => {
+            if daemon::check(io::stdin()) {
+                println!("{}", handover::READY);
+            }
+            Ok(())
+        }
+        Some("--resume") => resume(args.next().and_then(|fd| fd.parse().ok())),
+        Some(other) => Err(io::Error::other(format!("unknown option {other}"))),
+        None => start(),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("covod: {error}");
@@ -32,18 +46,33 @@ fn start() -> io::Result<()> {
         eprintln!("covod: already running");
         return Ok(());
     }
-    let path = proto::socket_path();
     // Left by one that did not end well: nobody else has the lock.
-    let _ = fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
-    let asks = ask::socket_path();
-    let _ = fs::remove_file(&asks);
-    let questions = UnixListener::bind(&asks)?;
+    remove_sockets();
+    let listener = UnixListener::bind(proto::socket_path())?;
+    let questions = UnixListener::bind(ask::socket_path())?;
     let login = first_since_login(&dir);
-    daemon::run(listener, questions, Saved::default_path(), data_dir(), login);
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(&asks);
-    Ok(())
+    let sockets = Sockets { listener, questions, lock };
+    let result = daemon::run(sockets, Saved::default_path(), data_dir(), login);
+    remove_sockets();
+    result
+}
+
+/// This process was the previous version until a moment ago.
+fn resume(state: Option<RawFd>) -> io::Result<()> {
+    let state = state.ok_or(io::ErrorKind::InvalidInput)?;
+    let state = handover::reopen(state).map(|file| {
+        unsafe { libc::close(state) };
+        file
+    })?;
+    let result = daemon::resume(state, Saved::default_path(), data_dir());
+    remove_sockets();
+    result
+}
+
+fn remove_sockets() {
+    for path in [proto::socket_path(), ask::socket_path()] {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Whether no other daemon ran since the user logged in. The folder alone cannot tell,

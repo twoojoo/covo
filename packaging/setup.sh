@@ -103,30 +103,31 @@ sed "s|@BIN@|$path/covod|" covo.service > "$unit"
 refresh
 echo "Installed $version in $bin"
 
-pid=$(systemctl --user show covo.service --property=MainPID --value 2> /dev/null || echo 0)
-if [ "${pid:-0}" != 0 ] && ! cmp -s "/proc/$pid/exe" "$bin/covod"; then
-    echo "Open terminals keep running on the previous daemon."
-    echo "The new one starts after Menu > Stop everything and quit, or: covo quit"
-fi
-
 # Reopen the window with the new version. This does not touch the terminals.
 running() {
     gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
         --method org.freedesktop.DBus.NameHasOwner "$id" 2> /dev/null | grep -q true
 }
+reopen=
 if running; then
     echo "Reopening the Covo window..."
     gdbus call --session --dest "$id" --object-path "/$(echo "$id" | tr . /)" \
         --method org.gtk.Actions.Activate quit '[]' '{}' > /dev/null
     tries=0
     while running && [ $tries -lt 60 ]; do sleep 0.5; tries=$((tries + 1)); done
-    if running; then
-        echo "Covo is still open: the new version starts once you quit and reopen it."
-    else
-        systemd-run --user --collect --quiet "$bin/covo"
-    fi
-else
+    reopen=1
+fi
+# The background service too becomes the new version, with its terminals open.
+if ! "$bin/covo" --finish-update 2> /dev/null; then
+    echo "Open terminals keep running on the previous version of the background service."
+    echo "The new one starts after Menu > Stop everything and quit, or: covo quit"
+fi
+if [ -z "$reopen" ]; then
     echo "Start it from the applications menu, or run: $bin/covo"
+elif running; then
+    echo "Covo is still open: the new version starts once you quit and reopen it."
+else
+    systemd-run --user --collect --quiet "$bin/covo"
 fi
 other=$(command -v covo || true)
 if [ -n "$other" ] && [ "$other" != "$bin/covo" ]; then

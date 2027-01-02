@@ -49,6 +49,18 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.0" date="2027-01-02">
+      <description>
+        <ul>
+          <li>After a logout or a shutdown, terminals come back with their text</li>
+          <li>From now on, updates keep terminals and commands running</li>
+          <li>See, open and find the ports that your programs listen on</li>
+          <li>Start and stop together the commands of a project</li>
+          <li>Search the history from the command line with "covo history"</li>
+          <li>Quieter list of saved commands</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.1" date="2027-01-02">
       <description>
         <ul>

@@ -12,7 +12,9 @@ use serde_json::json;
 
 use crate::APP_ID;
 use crate::ask::{self, Answer, Ask};
-use crate::diary;
+use crate::daemon::duration;
+use crate::diary::{self, Entry};
+use crate::ports::{self, Holder};
 use crate::proto::{State, Status, TabInfo};
 use crate::saved::{Command, Project, Saved, data_dir, expand, project_of, shorten};
 use crate::schedule;
@@ -31,10 +33,13 @@ Usage:
   covo cmd restart <name>    Stop it and start it again
   covo cmd logs <name>       Print its output, or that of its last run
   covo project               List projects
+  covo project start [name]  Start the commands that go with a project; also stop
+  covo ports [port]          Open ports, or who has one
+  covo history [words]       Commands that ran, searching their output too
   covo quit                  Stop everything and close the window
   covo --version
 
-\"covo run --help\", \"covo cmd --help\" and \"covo project --help\" tell more.
+Add --help to run, cmd, project, ports and history for more.
 ";
 
 const CMD_HELP: &str = "\
@@ -79,6 +84,44 @@ Projects.
 
 Usage:
   covo project [list] [--json]
+  covo project start|stop [<name>]
+  covo project start|stop --id <id>
+
+start and stop are for the commands with \"Start with the project\" on, in their dialog.
+<name> is the name of the project, its short form or its folder. Without it, the project is
+the one the current folder belongs to.
+";
+
+const PORTS_HELP: &str = "\
+Ports that programs in Covo listen on. With a number, who has that one, even outside Covo.
+
+Usage:
+  covo ports [<port>] [--all] [--json]
+
+Options:
+  --all     Programs outside Covo too, and ports picked at random by the system
+  --json    For other programs
+
+The exit code is 1 if nobody has that port.
+";
+
+const HISTORY_HELP: &str = "\
+Commands that ran in Covo, latest first. With some words, those that have them all in the
+command, in its name or in the output, with the lines that match.
+
+Usage:
+  covo history [<words>] [--project <name>] [--failed] [--limit <n>] [--json]
+  covo history --show <id>
+
+Options:
+  --project <name>    Only in this project: its name, short form or folder
+  --project-id <id>   The same, by id
+  --failed            Only those that failed
+  -n, --limit <n>     How many at most: 20 if not given
+  --show <id>         Print the whole output of one, by the ID of the first column
+  --json              For other programs
+
+Words that start with a dash go after --.
 ";
 
 const QUIT_HELP: &str = "\
@@ -125,8 +168,12 @@ pub fn run(args: Vec<OsString>) -> Option<u8> {
         Some("--help" | "-h" | "help") => print(HELP),
         Some("cmd" | "command" | "commands") => cmd(rest),
         Some("project" | "projects" | "proj") => projects(rest),
+        Some("history") => history(rest),
+        Some("ports" | "port") => list_ports(rest),
         Some("run") => run_command(rest),
         Some("quit") => quit(rest),
+        // For packaging/setup.sh.
+        Some("--finish-update") => finish_update(),
         Some("completion") => match rest.next().as_deref() {
             Some("bash") => print(COMPLETION),
             _ => usage("Only for bash: covo completion bash"),
@@ -184,6 +231,10 @@ struct Options {
     project: Option<String>,
     project_id: Option<u64>,
     folder: Option<PathBuf>,
+    failed: bool,
+    all: bool,
+    limit: Option<usize>,
+    show: Option<String>,
     words: Vec<String>,
 }
 
@@ -201,7 +252,11 @@ impl Options {
                 options.words.push(arg);
                 continue;
             }
-            let arg = if arg == "-y" { "--yes".to_owned() } else { arg };
+            let arg = match arg.as_str() {
+                "-y" => "--yes".to_owned(),
+                "-n" => "--limit".to_owned(),
+                _ => arg,
+            };
             let (name, inline) = match arg.split_once('=') {
                 Some((name, value)) => (name, Some(value.to_owned())),
                 None => (arg.as_str(), None),
@@ -221,6 +276,14 @@ impl Options {
                 options.yes = true;
                 continue;
             }
+            if name == "--all" {
+                options.all = true;
+                continue;
+            }
+            if name == "--failed" {
+                options.failed = true;
+                continue;
+            }
             let Some(value) = inline.or_else(|| args.next()) else {
                 return usage(format!("{name} needs a value"));
             };
@@ -231,6 +294,8 @@ impl Options {
                 "--id" => options.id = Some(number()?),
                 "--project-id" => options.project_id = Some(number()?),
                 "--project" => options.project = Some(value),
+                "--limit" => options.limit = Some(number()? as usize),
+                "--show" => options.show = Some(value),
                 _ => options.folder = Some(value.into()),
             }
         }
@@ -496,6 +561,7 @@ fn cmd(args: Args) -> Outcome {
 fn list_commands(state: &State, project: Option<&Project>, json: bool) -> Outcome {
     let all = state.commands.iter().filter(|c| project.is_none_or(|p| c.project == Some(p.id)));
     let project_of = |c: &Command| state.projects.iter().find(|p| Some(p.id) == c.project);
+    let ports = |id: u64| state.tabs.iter().find(|t| t.saved == Some(id)).map_or(&[][..], |t| &t.ports);
     let next = |id: u64| state.next.iter().find(|n| n.0 == id).map(|n| n.1);
     if json {
         let all = all.map(|c| {
@@ -511,13 +577,15 @@ fn list_commands(state: &State, project: Option<&Project>, json: bool) -> Outcom
                     "name": p.name,
                 })),
                 "state": Health::of_command(state, c.id).key(),
+                "ports": ports(c.id),
+                "with_project": c.with_project,
                 "failure": state.failure(c.id),
                 "next_run": next(c.id),
             })
         });
         return print_json(&all.collect());
     }
-    let mut rows = vec![header(&["ID", "SLUG", "NAME", "PROJECT", "STATE", "NEXT RUN"])];
+    let mut rows = vec![header(&["ID", "SLUG", "NAME", "PROJECT", "STATE", "PORT", "NEXT RUN"])];
     rows.extend(all.map(|c| {
         vec![
             c.id.to_string(),
@@ -525,6 +593,10 @@ fn list_commands(state: &State, project: Option<&Project>, json: bool) -> Outcom
             short(c.name()),
             project_of(c).map_or("-".into(), |p| short(&p.name)),
             Health::of_command(state, c.id).to_string(),
+            match ports(c.id) {
+                [] => "-".into(),
+                ports => ports.iter().map(u16::to_string).collect::<Vec<_>>().join(","),
+            },
             next(c.id).map_or("-".into(), |at| schedule::moment(at, schedule::now())),
         ]
     }));
@@ -555,16 +627,30 @@ fn act(action: &str, state: &State, command: &Command) -> Outcome {
             if let Answer::Already = send(stream, &Ask::Stop { command: id })? {
                 return print(&format!("“{name}” is not running\n"));
             }
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(10) {
-                if !self::state()?.tabs.iter().any(|t| t.saved == Some(id)) {
-                    return print(&format!("“{name}” stopped\n"));
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            fail(format!("“{name}” is still running. Stop it again to insist"))
+            wait_stopped(vec![(id, name)])
         }
         _ => logs(state, id, &name),
+    }
+}
+
+/// Tell as each one stops, for 10 seconds.
+fn wait_stopped(mut commands: Vec<(u64, String)>) -> Outcome {
+    let start = Instant::now();
+    loop {
+        let state = state()?;
+        let runs = |id: u64| state.tabs.iter().any(|t| t.saved == Some(id));
+        for (_, name) in commands.extract_if(.., |c| !runs(c.0)) {
+            print(&format!("“{name}” stopped\n"))?;
+        }
+        if commands.is_empty() {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let names: Vec<_> = commands.iter().map(|c| format!("“{}”", c.1)).collect();
+            let (verb, them) = if names.len() > 1 { ("are", "them") } else { ("is", "it") };
+            return fail(format!("{} {verb} still running. Stop {them} again to insist", names.join(", ")));
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -582,29 +668,253 @@ fn logs(state: &State, id: u64, name: &str) -> Outcome {
         return fail(format!("“{name}” is not running, and the history has no earlier run"));
     };
     let text = diary::output(&dir, &entry).map_err(|e| format!("Cannot read the history: {e}"))?;
-    let how = match entry.status {
-        _ if entry.stopped => "stopped".to_owned(),
-        Some(0) => "ended well".to_owned(),
-        Some(status) => format!("exit code {status}"),
-        None => "interrupted".to_owned(),
-    };
+    let how = how(&entry);
     // Apart from the output, which may go to a file.
     let _ = io::stdout().flush();
     eprintln!("Not running. Last run: {}, {how}", schedule::past(entry.at(), schedule::now()));
     print(&end(text))
 }
 
+fn how(entry: &Entry) -> String {
+    match entry.status {
+        _ if entry.stopped => "stopped".to_owned(),
+        Some(0) => "ended well".to_owned(),
+        Some(status) => format!("exit code {status}"),
+        None => "interrupted".to_owned(),
+    }
+}
+
+// ---- covo ports ------------------------------------------------------------
+
+fn list_ports(args: Args) -> Outcome {
+    let options = Options::parse(args, &["--json", "--all"], false)?;
+    if options.help {
+        return print(PORTS_HELP);
+    }
+    let wanted = match &options.words[..] {
+        [] => None,
+        [word] => match word.trim_start_matches(':').parse::<u16>() {
+            Ok(port) if port > 0 => Some(port),
+            _ => return usage(format!("“{word}” is not a port")),
+        },
+        _ => return usage("One port at a time"),
+    };
+    let state = state()?;
+    if state.tabs.iter().any(|t| t.root == 0) {
+        return fail(ask::OUTDATED);
+    }
+    let roots: Vec<_> = state.tabs.iter().map(|t| t.root).collect();
+    let mut found = Vec::new();
+    for (port, holder) in ports::all(&roots) {
+        let tab = match holder {
+            Holder::Terminal(root) => state.tabs.iter().find(|t| t.root == root),
+            _ => None,
+        };
+        let listed = tab.is_some_and(|t| t.ports.contains(&port));
+        if wanted.map_or(options.all || listed, |w| w == port) {
+            found.push((port, holder, tab));
+        }
+    }
+    if let (Some(port), true) = (wanted, found.is_empty()) {
+        if options.json {
+            print_json(&json!([]))?;
+        }
+        return fail(format!("Nobody has port {port}"));
+    }
+    let project_of = |t: &TabInfo| state.projects.iter().find(|p| Some(p.id) == t.project);
+    if options.json {
+        let all = found.iter().map(|(port, holder, tab)| {
+            json!({
+                "port": port,
+                "address": ports::address(*port),
+                "in_covo": tab.is_some(),
+                "name": match (holder, tab) {
+                    (_, Some(tab)) => Some(tab.name.as_str()),
+                    (Holder::Program(name), _) => Some(name.as_str()),
+                    _ => None,
+                },
+                "command_id": tab.and_then(|t| t.saved),
+                "project": tab.and_then(project_of).map(|p| json!({
+                    "id": p.id,
+                    "slug": slug_or(&p.name, "project", p.id),
+                    "name": p.name,
+                })),
+            })
+        });
+        return print_json(&all.collect());
+    }
+    if found.is_empty() {
+        eprintln!("No program in Covo has an open port. --all lists the others too.");
+        return Ok(());
+    }
+    let mut rows = vec![header(&["PORT", "NAME", "PROJECT", "ADDRESS"])];
+    rows.extend(found.iter().map(|(port, holder, tab)| {
+        let (name, place) = match (holder, tab) {
+            (_, Some(tab)) => (short(&tab.name), project_of(tab).map_or("-".into(), |p| short(&p.name))),
+            (Holder::Program(name), _) => (short(name), "(outside Covo)".into()),
+            _ => ("?".into(), "(system or another user)".into()),
+        };
+        vec![port.to_string(), name, place, ports::address(*port)]
+    }));
+    print(&table(&rows))
+}
+
+// ---- covo history ----------------------------------------------------------
+
+/// Matching lines shown for each command, and how much of each.
+const LINES: usize = 3;
+const WIDEST: usize = 160;
+
+/// Read from the files, so it works without the service too.
+fn history(args: Args) -> Outcome {
+    let allowed = ["--json", "--project", "--project-id", "--failed", "--limit", "--show"];
+    let options = Options::parse(args, &allowed, false)?;
+    if options.help {
+        return print(HISTORY_HELP);
+    }
+    let path = Saved::default_path();
+    let saved = Saved::peek(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = diary::default_dir();
+    let entries = match diary::list(&dir) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return fail(format!("Cannot read the history: {error}"));
+        }
+        entries => entries.unwrap_or_default(),
+    };
+    if let Some(wanted) = &options.show {
+        return show_entry(&dir, entries, wanted);
+    }
+    let project = options.project(&saved.projects)?;
+    let query = options.words.join(" ");
+    let wanted = |e: &Entry| {
+        project.is_none_or(|p| e.project == Some(p.id))
+            && (!options.failed || e.failed())
+            // Searches would find themselves.
+            && !e.command.trim_start().starts_with("covo history")
+    };
+    let limit = options.limit.unwrap_or(20).max(1);
+    // One at a time: reading every output takes long, and the first ones may be enough.
+    let found = entries.into_iter().filter(wanted).filter_map(|entry| {
+        diary::search(&dir, vec![entry], &query, || true).and_then(|found| found.into_iter().next())
+    });
+    let mut found: Vec<_> = found.take(limit + 1).collect();
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let project_of = |e: &Entry| saved.projects.iter().find(|p| Some(p.id) == e.project);
+    let lines = |e: &Entry| match query.trim() {
+        "" => Vec::new(),
+        _ => matching(&diary::output(&dir, e).unwrap_or_default(), &query),
+    };
+    if options.json {
+        let all = found.iter().map(|e| {
+            json!({
+                "id": code(e.id),
+                "command": e.command,
+                "name": e.name,
+                "folder": expand(&e.folder),
+                "project": project_of(e).map(|p| json!({
+                    "id": p.id,
+                    "slug": slug_or(&p.name, "project", p.id),
+                    "name": p.name,
+                })),
+                "started": e.at(),
+                "seconds": e.millis as f64 / 1000.,
+                "exit_code": e.status,
+                "stopped": e.stopped,
+                "matches": lines(e),
+            })
+        });
+        return print_json(&all.collect());
+    }
+    if found.is_empty() {
+        eprintln!("{}", match saved.diary_days {
+            0 => "The history is off. Turn it on in Menu > Keep history.",
+            _ => "Nothing found.",
+        });
+        return Ok(());
+    }
+    let mut rows = vec![header(&["ID", "STARTED", "TOOK", "RESULT", "PROJECT", "COMMAND"])];
+    let now = schedule::now();
+    rows.extend(found.iter().map(|e| {
+        let took = match e.millis {
+            0..1000 => "-".into(),
+            millis => duration(Duration::from_millis(millis)),
+        };
+        let project = project_of(e).map_or("-".into(), |p| short(&p.name));
+        let command = e.name.as_deref().unwrap_or(e.command.as_str());
+        let command = command.lines().next().unwrap_or_default();
+        vec![code(e.id), schedule::past(e.at(), now), took, how(e), project, short(command)]
+    }));
+    let table = table(&rows);
+    let mut out = String::new();
+    for (index, line) in table.lines().enumerate() {
+        out.push_str(&format!("{line}\n"));
+        if let Some(entry) = index.checked_sub(1).and_then(|i| found.get(i)) {
+            lines(entry).iter().for_each(|l| out.push_str(&format!("    {l}\n")));
+        }
+    }
+    print(&out)?;
+    if more {
+        eprintln!("There is more: --limit {} shows others", limit * 5);
+    }
+    Ok(())
+}
+
+fn show_entry(dir: &Path, entries: Vec<Entry>, wanted: &str) -> Outcome {
+    let wanted = wanted.to_lowercase();
+    let Some(entry) = entries.into_iter().find(|e| code(e.id) == wanted) else {
+        return fail(format!("Nothing in the history has id “{wanted}”. “covo history” lists them"));
+    };
+    let text = diary::output(dir, &entry).map_err(|e| format!("Cannot read the history: {e}"))?;
+    // Apart from the output, which may go to a file.
+    let when = schedule::past(entry.at(), schedule::now());
+    eprintln!("$ {}\n{when}, {}{}", clean(&entry.command), how(&entry), match entry.cut {
+        true => ", only the end was kept",
+        false => "",
+    });
+    print(&if text.is_empty() { text } else { text + "\n" })
+}
+
+/// Short, for people to copy: the end of the number in base 36. Two have the same only if
+/// they started some multiple of 36 minutes apart, to the microsecond.
+fn code(id: u64) -> String {
+    let digit = |n: u32| char::from_digit((id / 36u64.pow(n) % 36) as u32, 36).unwrap_or('0');
+    (0..6).rev().map(digit).collect()
+}
+
+/// The first lines with the words, or with as many of them as any line has.
+fn matching(text: &str, query: &str) -> Vec<String> {
+    let query = query.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut lines: Vec<_> = text
+        .lines()
+        .map(|line| {
+            let lower = line.to_lowercase();
+            (words.iter().filter(|w| lower.contains(**w)).count(), line)
+        })
+        .filter(|l| l.0 > 0)
+        .collect();
+    let most = lines.iter().map(|l| l.0).max();
+    lines.retain(|l| Some(l.0) == most);
+    lines.truncate(LINES);
+    lines.into_iter().map(|(_, l)| clean(l.trim()).chars().take(WIDEST).collect()).collect()
+}
+
 // ---- covo project ----------------------------------------------------------
 
 fn projects(args: Args) -> Outcome {
-    let options = Options::parse(args, &["--json"], false)?;
+    let mut options = Options::parse(args, &["--json", "--id"], false)?;
     if options.help {
         return print(PROJECT_HELP);
     }
-    match options.words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] | ["list" | "ls"] => (),
-        ["help"] => return print(PROJECT_HELP),
-        _ => return usage("Projects can only be listed. See covo project --help"),
+    let action = if options.words.is_empty() { "list".into() } else { options.words.remove(0) };
+    match action.as_str() {
+        "list" | "ls" if options.words.is_empty() && options.id.is_none() => (),
+        "list" | "ls" => return usage("Only --json goes with the list"),
+        "help" => return print(PROJECT_HELP),
+        "start" | "stop" if options.json => return usage("--json is only for the list"),
+        "start" | "stop" => return act_on_project(action == "start", options),
+        _ => return usage(format!("Unknown action “{action}”. See covo project --help")),
     }
     let state = state()?;
     let tabs = |id: u64| state.tabs.iter().filter(move |t| t.project == Some(id));
@@ -650,6 +960,54 @@ fn projects(args: Args) -> Outcome {
         ]
     }));
     print(&table(&rows))
+}
+
+/// All the commands that go with the project. One that fails does not hold the others.
+fn act_on_project(start: bool, mut options: Options) -> Outcome {
+    options.project_id = options.id;
+    options.project = match (options.words.pop(), options.id) {
+        (Some(_), Some(_)) => return usage("Give either a name or --id"),
+        _ if !options.words.is_empty() => {
+            return usage("One project at a time. Put names with spaces between quotes");
+        }
+        (name, _) => name,
+    };
+    let state = state()?;
+    let here = || {
+        let id = project_of(&state.projects, &std::env::current_dir().ok()?);
+        state.projects.iter().find(|p| Some(p.id) == id)
+    };
+    let Some(project) = options.project(&state.projects)?.or_else(here) else {
+        return usage("This folder is in no project. Give the name of one: “covo project” lists them");
+    };
+    let commands: Vec<_> = state.together(Some(project.id)).collect();
+    if commands.is_empty() {
+        return fail(format!(
+            "No command goes with “{}”. Turn on “Start with the project” in those that should",
+            clean(&project.name)
+        ));
+    }
+    if start {
+        let mut failed = None;
+        for (command, _) in commands {
+            if let Err(Failure(_, text)) = act("start", &state, command) {
+                eprintln!("covo: “{}”: {text}", clean(command.name()));
+                failed = Some(());
+            }
+        }
+        return failed.map_or(Ok(()), |()| fail("Not everything was started"));
+    }
+    let mut stopping = Vec::new();
+    for (command, _) in commands.into_iter().filter(|c| c.1) {
+        if let Some(stream) = ask::find()? {
+            send(stream, &Ask::Stop { command: command.id })?;
+            stopping.push((command.id, clean(command.name())));
+        }
+    }
+    if stopping.is_empty() {
+        return print("Nothing was running\n");
+    }
+    wait_stopped(stopping)
 }
 
 // ---- covo run --------------------------------------------------------------
@@ -698,6 +1056,21 @@ fn command_line(words: &[String]) -> String {
     }
 }
 
+/// Make the running service become the version just installed, with its terminals open.
+fn finish_update() -> Outcome {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        let Some(stream) = ask::find()? else { return Ok(()) };
+        match ask::ask(stream, &Ask::Update) {
+            Ok(Answer::Already) => return Ok(()),
+            Ok(Answer::Problem { text }) => return fail(text),
+            // Under way, or it was cut off by the change.
+            Ok(_) | Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    fail("The background service does not answer")
+}
+
 // ---- covo quit -------------------------------------------------------------
 
 fn quit(args: Args) -> Outcome {
@@ -736,6 +1109,9 @@ fn question(state: Option<&State>) -> Option<String> {
                 state.tabs.iter().filter(active).map(|t| format!("  {}\n", short(&t.name))).collect();
             if !lines.is_empty() {
                 text = format!("Still running:\n{}", lines.concat());
+            }
+            if state.reopen && !lines.is_empty() {
+                text.push_str("Terminals come back when you open Covo again, without their commands running.\n");
             }
             if !state.next.is_empty() {
                 text.push_str(
@@ -876,6 +1252,19 @@ mod tests {
     }
 
     #[test]
+    fn history_lines() {
+        let text = "start\nlistening on 3000\nError: port 3000 busy\nerror again\n  error\x1b[1m\n";
+        let found = matching(text, "ERROR 3000");
+        assert_eq!(found, ["Error: port 3000 busy"]);
+        // Never in the same line.
+        assert_eq!(matching(text, "start again"), ["start", "error again"]);
+        assert_eq!(matching("  error\x1b[1m", "error"), ["error [1m"]);
+        assert!(matching(text, "nothing").is_empty());
+        assert_eq!(code(35), "00000z");
+        assert_ne!(code(1_767_000_000_000_000), code(1_767_000_000_000_001));
+    }
+
+    #[test]
     fn asks_before_quitting() {
         let tab = |name: &str, status| TabInfo {
             id: 1,
@@ -889,6 +1278,8 @@ mod tests {
             stops: 0,
             hidden: false,
             project: None,
+            ports: Vec::new(),
+            root: 0,
             asking: None,
             outcome: None,
         };

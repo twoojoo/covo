@@ -24,7 +24,8 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 
 - **Saved commands**, at the bottom of the sidebar, start with a click in a terminal of their own,
   which closes when the command ends. If the command is already running, the click shows
-  it. **+** suggests the current terminal's command; the pencil edits or deletes.
+  it. **+** suggests the current terminal's command; the pencil,
+  with the pointer on it, edits or deletes.
 - **Keep alive**, in the command's dialog: if it stops, Covo starts it again after 1 second,
   then 2, 4… up to 30 if it keeps stopping. The pause button next to the command suspends
   this without stopping it. Closing its terminal only puts it out of sight: the command
@@ -32,6 +33,9 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 - **Start at login**, in the command's dialog: it starts when you log in, without opening
   the window. If you stop it, it stays stopped until the next login. With keep alive it
   retries until the network is ready.
+- **Start with the project**, in the command's dialog: **▶** and **■** next to Commands start
+  and stop together all those of the project that have it, like its server, database and
+  tunnel.
 - **Run automatically**, in the command's dialog: at intervals, at a time on the days you
   choose, or with a cron expression, which Covo puts into words along with the next three times. It runs out of sight and the command shows when it is next; click it while it runs
   to watch. If the computer was off or asleep, what was missed runs once, half a minute after
@@ -52,6 +56,11 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 - The window is only a view: closing it does not touch the terminals, which live in a
   background service. Reopen it to find everything there, further along. They stop with
   **Menu > Stop everything and quit**, at logout or at shutdown.
+- **Reopen terminals**: after a logout, a shutdown or a crash they come back with their name,
+  folder, project and text. The command that was running is written at the prompt: Enter runs
+  it again. The text is kept in `~/.local/share/covo/terminals`, readable only by you, unless
+  history is off or a command with a leading space ran in that terminal. Turn it off in
+  **Menu > Reopen terminals**, which also deletes what was kept.
 - **+** opens a terminal. The sidebar lists them with their state: green running,
   blue waiting for you, green ring finished, hollow idle, red failed.
 - **⟳** runs again the command that names the terminal, **■** stops it (press again to
@@ -63,6 +72,11 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 - **Waiting for you**: a blue dot and a notification tell when a running command stops to ask
   something: a password, `[y/N]`, any question. Covo looks at how the program uses the
   terminal, not at which program it is, so an unusual question over `ssh` may go unnoticed.
+- **Ports**: while a program listens on a port, like `:5173`, its row tells. A click opens it
+  in the browser, or copies the address if it is a database or the like; right click for
+  the others. If a command fails because its port is taken, Covo says by whom. Ports picked
+  at random by the system are left out, and those of programs run by root or in containers
+  cannot be seen. **Menu > Ports…** lists them all, from every project.
 - **Agents** and other programs can tell by themselves how they are doing, with
   [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): Covo shows when they
   need you and when they have finished, with a green ring and a notification until you look.
@@ -73,7 +87,8 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 - **Find** (`Ctrl+Shift+F`) looks for text in the current terminal, history included. Case
   matters only if you type capitals.
 - `Ctrl+click` opens links: web and mail addresses only.
-- **Go to** (`Ctrl+K`) reaches any terminal, command or project with a few letters.
+- **Go to** (`Ctrl+K`) reaches any terminal, command or project with a few letters. Type a
+  port to see who has it, even outside Covo, or `:` to list those of your terminals.
 - Terminals you never typed in close after 1 minute. Change it in **Menu > Close unused
   terminals**, or set any number of seconds as `close_unused_secs` in `saved.json`.
   Renamed terminals and saved commands are left alone.
@@ -124,6 +139,9 @@ covo run -- npm run build        # run something in Covo: it goes on without thi
 covo cmd                         # saved commands, with their state
 covo cmd start port-forward-db   # also stop, restart, logs
 covo project                     # projects
+covo project start               # the commands that go with the project of this folder
+covo ports                       # open ports; "covo ports 5173" tells who has one
+covo history error 5432          # what ran, looking in the output too
 covo quit                        # stop everything and close the window; asks first
 ```
 
@@ -134,7 +152,8 @@ covo quit                        # stop everything and close the window; asks fi
   more. `covo run --project my-api -- make` runs in the folder of that project instead.
 - `covo run` starts from the usual environment of your terminals, without the variables set
   only in the current shell. Its terminal stays open, to read the output.
-- `covo cmd --json` and `covo project --json` are for other programs. Exit codes: 0 done,
+- `covo history --show <id>` prints a whole output, `--failed` leaves only what failed.
+- `--json`, with `covo cmd`, `covo project`, `covo ports` and `covo history`, is for other programs. Exit codes: 0 done,
   1 failed, 2 wrong usage.
 - Tab completes commands, projects and options in bash. `covo --help` tells the rest.
 
@@ -184,14 +203,17 @@ tries them on clean systems and `scripts/key.sh` signs them.
   a socket of its own (`src/ask.rs`), so it never takes the place of the window.
 - When the window connects, the daemon sends it the screen rebuilt as control codes
   (`src/dump.rs`), then the output as it comes.
-- Updating the window stops nothing. An updated daemon is used only after **Stop
-  everything and quit**, or from the next login. Log: `journalctl --user -u covo`.
+- Updating stops nothing. When it finds a new version in its place, the daemon pauses the
+  terminals, writes down all it knows in memory and runs the new program in its own process,
+  so that what runs in them goes on (`src/handover.rs`). Before that the new version is asked
+  whether it can go on from there: if it cannot, the previous one stays until **Stop everything and
+  quit** or the next login. This works from 0.4.0 on. Log: `journalctl --user -u covo`.
 
 ## Limits
 
 - Names, exit codes, running again and history work with bash, zsh and fish, whose hooks are
   in `data/`. With other shells Covo only sees whether something is running.
-- Everything stops at logout: for what must run without you logged in, use systemd.
+- Commands stop at logout: for what must run without you logged in, use systemd.
 - `Ctrl+K` does not reach the shell, where it would delete to the end of the line. With
   projects, neither does `Alt` with a digit, which would repeat the next key.
 - Commands with a leading space, hidden from the history, do not name the terminal.

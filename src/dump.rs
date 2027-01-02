@@ -82,6 +82,34 @@ pub fn dump<T: EventListener>(term: &mut Term<T>) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Longest text worth keeping for the next time.
+const KEPT: usize = 256 << 10;
+
+/// Only what was printed on the main screen, without modes: a new shell goes on below it.
+pub fn contents<T: EventListener>(term: &mut Term<T>) -> Vec<u8> {
+    let mut out = String::new();
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        let alternate = term.grid().clone();
+        term.swap_alt();
+        dump_screen(term, &mut out);
+        term.swap_alt();
+        *term.grid_mut() = alternate;
+    } else {
+        dump_screen(term, &mut out);
+    }
+    let mut text = out.as_str();
+    while let Some(rest) = ["\r\n", "\x1b[0m"].iter().find_map(|end| text.strip_suffix(end)) {
+        text = rest;
+    }
+    // At the end of a line nothing is left of its colours.
+    let extra = text.len().saturating_sub(KEPT);
+    let from = match extra {
+        0 => 0,
+        _ => text.as_bytes()[extra..].windows(2).position(|w| w == b"\r\n").map_or(text.len(), |at| extra + at + 2),
+    };
+    text.as_bytes()[from..].to_vec()
+}
+
 /// History and visible lines of the current screen, from an empty one.
 fn dump_screen<T: EventListener>(term: &Term<T>, out: &mut String) {
     let grid = term.grid();

@@ -18,6 +18,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Ask {
+    /// Become the version that was installed, if another. `Already` once it is so.
+    Update,
     State,
     /// These three are about saved commands.
     Start { command: u64 },
@@ -66,7 +68,7 @@ pub fn serve(listener: UnixListener, answer: impl Fn(Ask) -> Option<Answer> + Cl
     });
 }
 
-const OUTDATED: &str = "Covo was updated, but its background service is still the previous version.\n\
+pub const OUTDATED: &str = "Covo was updated, but its background service is still the previous version.\n\
     Use Menu > Stop everything and quit, or \"covo quit\", then open Covo again.";
 
 pub fn ask(stream: UnixStream, ask: &Ask) -> io::Result<Answer> {

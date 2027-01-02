@@ -21,7 +21,7 @@ pub enum Heard {
     Report(Report),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum State {
     Idle,
     Working,
@@ -32,7 +32,7 @@ enum State {
 
 /// A program may have several of these, for parts of its work. The one of the whole has an
 /// empty id.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Record {
     id: String,
     state: State,
@@ -155,7 +155,7 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// All that a terminal was told, the latest last.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Records(Vec<Record>);
 
 impl Records {

@@ -17,6 +17,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use serde::{Deserialize, Serialize};
 
+use crate::handover::{Blobs, Place};
 use crate::proto::Size;
 use crate::saved::data_dir;
 use crate::schedule::{local, now};
@@ -85,9 +86,26 @@ pub struct Capture {
     secret: bool,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrozenCapture {
+    bytes: Place,
+    cut: bool,
+    secret: bool,
+}
+
 impl Capture {
     pub fn new(secret: bool) -> Self {
         Self { secret, ..Default::default() }
+    }
+
+    pub fn freeze(&self, blobs: &mut Blobs) -> FrozenCapture {
+        FrozenCapture { bytes: blobs.put(&self.bytes), cut: self.cut, secret: self.secret }
+    }
+
+    pub fn thaw(frozen: &FrozenCapture, blobs: &Blobs) -> Self {
+        let bytes = blobs.get(frozen.bytes).to_vec();
+        Self { bytes, cut: frozen.cut, secret: frozen.secret }
     }
 
     pub fn add(&mut self, bytes: &[u8]) {
@@ -138,6 +156,8 @@ enum Order {
     Forget(Vec<u64>),
     /// How many days to keep. Zero keeps nothing.
     Keep(u32),
+    /// Tell when everything before this is done.
+    Flush(Sender<()>),
 }
 
 /// Writes in a thread of its own.
@@ -160,6 +180,10 @@ impl Writer {
                     Ok(Order::Add(what)) => {
                         let (entry, capture, size) = *what;
                         purge(&dir, days, LARGEST).and_then(|()| add(&dir, entry, capture, size))
+                    }
+                    Ok(Order::Flush(done)) => {
+                        let _ = done.send(());
+                        continue;
                     }
                     Ok(Order::Forget(ids)) => forget(&dir, &ids),
                     Ok(Order::Keep(new)) => {
@@ -190,6 +214,13 @@ impl Writer {
 
     pub fn add(&self, entry: Entry, capture: Capture, size: Size) {
         self.send(Order::Add(Box::new((entry, capture, size))));
+    }
+
+    /// Finish writing.
+    pub fn flush(&self) {
+        let (done, wait) = mpsc::channel();
+        self.send(Order::Flush(done));
+        let _ = wait.recv_timeout(Duration::from_secs(10));
     }
 
     pub fn forget(&self, ids: Vec<u64>) {

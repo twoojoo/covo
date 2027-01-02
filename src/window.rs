@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
+use covo_core::ports::{self, Holder};
 use covo_core::proto::{PROTOCOL, Reply, Request, State, Status, TabInfo};
 use covo_core::saved::{Command, Project, expand, project_of, shorten};
 use covo_core::schedule;
@@ -27,6 +28,9 @@ mod panes;
 mod sidebar;
 mod swipe;
 
+/// How long the background service may take to come back when it is meant to.
+const RESTART_LIMIT: Duration = Duration::from_secs(15);
+
 struct Tab {
     id: u64,
     info: RefCell<TabInfo>,
@@ -36,6 +40,7 @@ struct Tab {
     dot: gtk::Box,
     label: gtk::Label,
     folder: gtk::Label,
+    port: gtk::Button,
 }
 
 impl Tab {
@@ -52,6 +57,7 @@ pub struct Covo {
     app: adw::Application,
     window: adw::ApplicationWindow,
     selector: sidebar::Selector,
+    together: sidebar::Together,
     /// What is in the sidebar below the selector.
     slide: swipe::Slide,
     /// Terminals of the project in view, except those of saved commands.
@@ -95,7 +101,7 @@ pub struct Covo {
     wants_new: Cell<bool>,
     wants_folder: RefCell<Option<PathBuf>>,
     /// The user agreed to end the old daemon.
-    restarting: Cell<bool>,
+    restarting: Cell<Option<Instant>>,
     /// While it is open.
     history: RefCell<Option<Rc<history::History>>>,
 }
@@ -137,6 +143,7 @@ impl Covo {
         }
         menu.append(Some("Find…"), Some("win.find"));
         menu.append(Some("Go to…"), Some("win.go-to"));
+        menu.append(Some("Ports…"), Some("win.ports"));
         menu.append(Some("Split right"), Some("win.split-right"));
         menu.append(Some("Split down"), Some("win.split-down"));
         let keep = gio::Menu::new();
@@ -148,6 +155,7 @@ impl Covo {
         menu.append(Some("History…"), Some("win.history"));
         menu.append_submenu(Some("Keep history"), &keep);
         menu.append_submenu(Some("Close unused terminals"), &unused);
+        menu.append(Some("Reopen terminals"), Some("app.reopen"));
         menu.append(Some("Stop everything and quit"), Some("app.stop-all"));
         let menu = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
@@ -182,18 +190,22 @@ impl Covo {
         commands.set_placeholder(Some(&hint));
         let heading =
             gtk::Label::builder().label("Commands").xalign(0.).hexpand(true).build();
-        heading.add_css_class("heading");
+        heading.set_css_classes(&["caption-heading", "dim-label"]);
         let add_command = gtk::Button::builder()
             .icon_name("list-add-symbolic")
             .tooltip_text("Save a command")
             .action_name("win.add-command")
-            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .css_classes(["flat", "circular", "small"])
             .build();
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         bar.set_margin_start(14);
         bar.set_margin_end(6);
         bar.set_margin_top(4);
         bar.append(&heading);
+        let together = sidebar::Together::new();
+        bar.append(&together.stop);
+        bar.append(&together.start);
         bar.append(&add_command);
         let commands_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -284,6 +296,7 @@ impl Covo {
             app: app.clone(),
             window,
             selector,
+            together,
             slide,
             list,
             commands,
@@ -313,7 +326,7 @@ impl Covo {
             loaded: Cell::new(false),
             wants_new: Cell::new(false),
             wants_folder: RefCell::default(),
-            restarting: Cell::new(false),
+            restarting: Cell::default(),
         });
         covo.setup();
         covo.setup_swipe(&sidebar);
@@ -377,7 +390,8 @@ impl Covo {
         action("find", &["<Ctrl><Shift>f"], |c| c.open_find());
         action("find-older", &[], |c| c.find(Some(true)));
         action("find-newer", &[], |c| c.find(Some(false)));
-        action("go-to", &["<Ctrl>k"], |c| c.go_to());
+        action("go-to", &["<Ctrl>k"], |c| c.go_to(""));
+        action("ports", &[], |c| c.go_to(":"));
         action("zoom-in", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"], |c| {
             c.set_zoom(c.zoom.get() + 1)
         });
@@ -456,6 +470,16 @@ impl Covo {
             }
         });
         self.app.add_action(&keep_history);
+
+        // Whether terminals come back after a logout.
+        let reopen = gio::SimpleAction::new_stateful("reopen", None, &false.to_variant());
+        reopen.set_enabled(false);
+        let covo = self.clone();
+        reopen.connect_activate(move |_, _| {
+            let on = !covo.state.borrow().reopen;
+            covo.request(Request::Reopen { on });
+        });
+        self.app.add_action(&reopen);
 
         // "covo --new-tab", meant for a desktop shortcut.
         let new_tab = gio::SimpleAction::new("new-tab", None);
@@ -555,7 +579,8 @@ impl Covo {
     fn lost(self: &Rc<Self>) {
         self.link.replace(None);
         self.apply(State::default());
-        if self.restarting.replace(false) {
+        // Perhaps more than once: the previous one may still accept connections as it leaves.
+        if self.restarting.get().is_some_and(|at| at.elapsed() < RESTART_LIMIT) {
             self.connect();
         } else if self.connected.get().elapsed() < Duration::from_secs(5) {
             self.fail("The background service stopped right after starting.");
@@ -584,7 +609,16 @@ impl Covo {
             News::Reply(Reply::Hello { protocol, .. }) if protocol != PROTOCOL => {
                 self.ask_update()
             }
-            News::Reply(Reply::Hello { revision, .. }) => self.revision.set(revision),
+            News::Reply(Reply::Hello { revision, .. }) => {
+                self.revision.set(revision);
+                self.restarting.set(None);
+                // It may be from before an update.
+                if revision >= 11 {
+                    self.request(Request::Update);
+                }
+            }
+            // With all its terminals: they will be there when the connection is back.
+            News::Reply(Reply::Updating) => self.restarting.set(Some(Instant::now())),
             News::Reply(Reply::State(state)) => {
                 self.apply(state);
                 if !self.loaded.replace(true) {
@@ -632,7 +666,7 @@ impl Covo {
         let covo = self.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "ok" {
-                covo.restarting.set(true);
+                covo.restarting.set(Some(Instant::now()));
                 covo.request(Request::Shutdown);
             } else {
                 covo.app.quit();
@@ -724,6 +758,11 @@ impl Covo {
             action.set_enabled(self.revision.get() >= 8);
             action.set_state(&(state.diary_days as i32).to_variant());
         }
+        let action = self.app.lookup_action("reopen");
+        if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+            action.set_enabled(self.revision.get() >= 11);
+            action.set_state(&state.reopen.to_variant());
+        }
         if (old.diary, old.diary_days) != (state.diary, state.diary_days) {
             // Once the new state is in place.
             let covo = Rc::downgrade(self);
@@ -793,7 +832,66 @@ impl Covo {
         }
     }
 
-    fn go_to(self: &Rc<Self>) {
+    /// The other ports in use, to tell who has one: only found by number.
+    fn port_items(self: &Rc<Self>, state: &State) -> Vec<switcher::Item> {
+        let roots: Vec<_> = state.tabs.iter().map(|t| t.root).collect();
+        // An older daemon does not tell which terminals they belong to.
+        if roots.contains(&0) {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        for (port, holder) in ports::all(&roots) {
+            let tab = match holder {
+                Holder::Terminal(root) => state.tabs.iter().find(|t| t.root == root),
+                _ => None,
+            };
+            let (detail, kind) = match (&holder, tab) {
+                (_, Some(tab)) => (in_project(state, tab.project, tab.name.clone()), "Port"),
+                (Holder::Program(name), _) => (name.clone(), "Outside Covo"),
+                _ => ("The system or another user".to_owned(), "Outside Covo"),
+            };
+            let covo = Rc::downgrade(self);
+            let saved = tab.and_then(|t| t.saved);
+            let saved = saved.filter(|id| state.commands.iter().any(|c| c.id == *id));
+            let id = tab.map(|t| t.id);
+            let run = move || {
+                let Some(covo) = covo.upgrade() else { return };
+                match (saved, id) {
+                    // Its terminal may be out of sight.
+                    (Some(command), _) => covo.request(Request::Launch { command }),
+                    (_, Some(id)) => covo.show_tab(id),
+                    _ => covo.open_port(port),
+                }
+            };
+            let covo = Rc::downgrade(self);
+            let open = move || {
+                if let Some(covo) = covo.upgrade() {
+                    covo.open_port(port);
+                }
+            };
+            let (icon, verb) = match ports::is_web(port) {
+                true => ("web-browser-symbolic", "Open"),
+                false => ("edit-copy-symbolic", "Copy"),
+            };
+            items.push(switcher::Item {
+                icon: "network-server-symbolic",
+                name: format!(":{port}"),
+                detail,
+                kind,
+                run: Box::new(run),
+                port: Some(switcher::Port {
+                    listed: tab.is_some_and(|t| t.ports.contains(&port)),
+                    icon,
+                    tooltip: format!("{verb} localhost:{port}"),
+                    open: Box::new(open),
+                }),
+            });
+        }
+        items
+    }
+
+    /// With something to look for already.
+    fn go_to(self: &Rc<Self>, query: &str) {
         if !self.loaded.get() || self.window.visible_dialog().is_some() {
             return;
         }
@@ -804,7 +902,7 @@ impl Covo {
                     run(&covo);
                 }
             });
-            switcher::Item { icon, name: name.to_owned(), detail, kind, run }
+            switcher::Item { icon, name: name.to_owned(), detail, kind, run, port: None }
         };
         let mut items = Vec::new();
         let state = self.state.borrow();
@@ -847,9 +945,10 @@ impl Covo {
                 covo.open_folder(&path)
             })));
         }
+        items.extend(self.port_items(&state));
         drop(state);
         let covo = Rc::downgrade(self);
-        switcher::present(&self.window, items, move || {
+        switcher::present(&self.window, items, query, move || {
             if let Some(covo) = covo.upgrade() {
                 covo.focus_terminal();
             }
@@ -977,6 +1076,8 @@ impl Covo {
         content.add_css_class("terminal-row");
         content.append(&dot);
         content.append(&text);
+        let port = sidebar::port_button();
+        content.append(&port);
         content.append(&close);
         let row = gtk::ListBoxRow::builder().child(&content).build();
 
@@ -989,6 +1090,7 @@ impl Covo {
             dot,
             label,
             folder,
+            port,
         });
 
         let covo = Rc::downgrade(self);
@@ -1060,6 +1162,9 @@ impl Covo {
             1 => "One command is running and will be stopped. ".to_owned(),
             n => format!("{n} commands are running and will be stopped. "),
         };
+        if running > 0 && self.state.borrow().reopen {
+            body.push_str("Terminals come back when you open Covo again, without their commands running. ");
+        }
         if scheduled {
             body.push_str("Scheduled commands will not start until you open Covo or log in again.");
         }
@@ -1202,6 +1307,18 @@ impl Covo {
         check_notify(&keep);
         keep.connect_active_notify(check_notify);
         group.add(&notify);
+        let supported = self.revision.get() >= 10;
+        let with_project = adw::SwitchRow::builder()
+            .title("Start with the project")
+            .subtitle(if supported {
+                "All at once, from ▶ in Commands"
+            } else {
+                "To use it, finish the update: Menu > Stop everything and quit"
+            })
+            .active(command.with_project)
+            .sensitive(supported)
+            .build();
+        group.add(&with_project);
         let automatic = Rc::new(Automatic::new(command.schedule.clone(), self.revision.get()));
         automatic.rows().for_each(|row| group.add(row));
         // What is kept alive runs all the time.
@@ -1269,6 +1386,7 @@ impl Covo {
                         keep_alive: keep.is_active(),
                         at_login: at_login.is_active(),
                         notify: notify.is_active(),
+                        with_project: with_project.is_active(),
                         schedule: automatic.schedule(),
                         project: command.project,
                     },
@@ -1362,6 +1480,7 @@ impl Covo {
             Status::Waiting => "Stopped, restarting soon".to_owned(),
             Status::Failed(status) => format!("Failed (code {status})"),
         };
+        sidebar::set_ports(&tab.port, &info.ports);
         sidebar::set_state(&tab.dot, Some(sidebar::Health::of(&info)));
         tab.row.set_tooltip_text(Some(&format!("{}\n{state}", info.name)));
         if self.shown.get().front == Some(tab.id) {

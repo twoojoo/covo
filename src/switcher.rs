@@ -1,4 +1,4 @@
-//! Type a few letters to reach a terminal, a command or a folder.
+//! Type a few letters to reach a terminal, a command or a folder, or a number for a port.
 
 use std::rc::Rc;
 
@@ -12,11 +12,26 @@ pub struct Item {
     pub detail: String,
     pub kind: &'static str,
     pub run: Box<dyn Fn()>,
+    pub port: Option<Port>,
 }
 
-pub fn present(window: &adw::ApplicationWindow, items: Vec<Item>, closed: impl Fn() + 'static) {
+/// Ports only come up when looked for: with a number, or with ":" for the list.
+pub struct Port {
+    /// Otherwise only its number finds it.
+    pub listed: bool,
+    pub icon: &'static str,
+    pub tooltip: String,
+    pub open: Box<dyn Fn()>,
+}
+
+pub fn present(
+    window: &adw::ApplicationWindow,
+    items: Vec<Item>,
+    query: &str,
+    closed: impl Fn() + 'static,
+) {
     let entry = gtk::SearchEntry::builder()
-        .placeholder_text("Terminals, commands and projects")
+        .placeholder_text("Terminals, commands, projects, :ports")
         .search_delay(0)
         .hexpand(true)
         .margin_top(12)
@@ -53,14 +68,41 @@ pub fn present(window: &adw::ApplicationWindow, items: Vec<Item>, closed: impl F
     let fill = glib::clone!(
         #[weak]
         list,
+        #[weak]
+        none,
+        #[weak]
+        dialog,
         #[strong]
         items,
         move |query: &str| {
+            let ports = query.trim() == ":";
+            none.set_label(if ports { "No program in Covo has an open port" } else { "Nothing found" });
             while let Some(row) = list.row_at_index(0) {
                 list.remove(&row);
             }
             for index in search(&items, query) {
                 let row = row(&items[index]);
+                if let Some(port) = &items[index].port {
+                    let open = gtk::Button::builder()
+                        .icon_name(port.icon)
+                        .tooltip_text(&port.tooltip)
+                        .valign(gtk::Align::Center)
+                        .css_classes(["flat", "circular"])
+                        .build();
+                    let items = items.clone();
+                    let dialog = dialog.downgrade();
+                    open.connect_clicked(move |_| {
+                        if let Some(dialog) = dialog.upgrade() {
+                            dialog.close();
+                        }
+                        if let Some(port) = &items[index].port {
+                            (port.open)();
+                        }
+                    });
+                    if let Some(content) = row.child().and_downcast::<gtk::Box>() {
+                        content.append(&open);
+                    }
+                }
                 // Its place among all the items.
                 row.set_widget_name(&index.to_string());
                 list.append(&row);
@@ -68,7 +110,8 @@ pub fn present(window: &adw::ApplicationWindow, items: Vec<Item>, closed: impl F
             list.select_row(list.row_at_index(0).as_ref());
         }
     );
-    fill("");
+    entry.set_text(query);
+    fill(query);
     entry.connect_search_changed(move |entry| fill(&entry.text()));
 
     list.connect_row_activated(glib::clone!(
@@ -127,13 +170,21 @@ pub fn present(window: &adw::ApplicationWindow, items: Vec<Item>, closed: impl F
     dialog.connect_closed(move |_| closed());
     dialog.present(Some(window));
     dialog.set_focus(Some(&entry));
+    // Not selected, to go on typing.
+    entry.set_position(-1);
 }
 
 /// Items with all the words, those with the words in the name first.
 fn search(items: &[Item], query: &str) -> Vec<usize> {
     let query = query.to_lowercase();
     let has_all = |text: &str| query.split_whitespace().all(|word| text.contains(word));
+    let number = query.contains(|c: char| c.is_ascii_digit());
+    let wanted = |item: &Item| match &item.port {
+        Some(port) => number || port.listed && query.trim_start().starts_with(':'),
+        None => true,
+    };
     let mut found: Vec<_> = (0..items.len())
+        .filter(|i| wanted(&items[*i]))
         .filter_map(|i| {
             let name = items[i].name.to_lowercase();
             let rank = if name.starts_with(query.trim()) {
@@ -187,6 +238,7 @@ mod tests {
             detail: detail.into(),
             kind: "",
             run: Box::new(|| ()),
+            port: None,
         };
         let items = [
             item("logs", "~/dev/api"),
@@ -199,5 +251,16 @@ mod tests {
         assert_eq!(search(&items, "dev shop "), [1]);
         assert_eq!(search(&items, "db kube"), [1]);
         assert!(search(&items, "nope").is_empty());
+
+        let port = |name: &str, detail: &str, listed| Item {
+            port: Some(Port { listed, icon: "", tooltip: String::new(), open: Box::new(|| ()) }),
+            ..item(name, detail)
+        };
+        let items = [item("web", ""), port(":5173", "web", true), port(":631", "", false)];
+        assert_eq!(search(&items, ""), [0]);
+        assert_eq!(search(&items, "web"), [0]);
+        assert_eq!(search(&items, ":"), [1]);
+        assert_eq!(search(&items, "5173"), [1]);
+        assert_eq!(search(&items, ":63"), [2]);
     }
 }

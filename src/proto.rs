@@ -17,8 +17,9 @@ use crate::status::Outcome;
 pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests or settings: older daemons ignore the ones they do not know.
 /// 4 added `Command::notify`, 5 `TabInfo::asking`,
-/// 6 `Command::schedule`, 7 `Schedule::Cron`, 8 the diary, 9 `TabInfo::outcome`.
-pub const REVISION: u32 = 9;
+/// 6 `Command::schedule`, 7 `Schedule::Cron`, 8 the diary, 9 `TabInfo::outcome`,
+/// 10 `Command::with_project` and `TabInfo::ports`, 11 updating in place and `State::reopen`.
+pub const REVISION: u32 = 11;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -62,6 +63,12 @@ pub struct TabInfo {
     /// How its program ended what it was doing, until the user sees it.
     #[serde(default)]
     pub outcome: Option<Outcome>,
+    /// Those its programs listen on, lowest first.
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    /// Its first process. Zero from daemons before revision 10.
+    #[serde(default)]
+    pub root: i32,
 }
 
 /// Everything the window shows besides the terminals' contents.
@@ -91,12 +98,23 @@ pub struct State {
     /// Goes up when the diary changes.
     #[serde(default)]
     pub diary: u64,
+    /// Open the same terminals again after a logout.
+    #[serde(default)]
+    pub reopen: bool,
 }
 
 impl State {
     /// Why the last run of a saved command failed, if it did.
     pub fn failure(&self, command: u64) -> Option<&str> {
         self.failures.iter().find(|f| f.0 == command).map(|f| f.1.as_str())
+    }
+}
+
+impl State {
+    /// Those that start and stop along with a project, and whether each has a terminal.
+    pub fn together(&self, project: Option<u64>) -> impl Iterator<Item = (&Command, bool)> {
+        let commands = self.commands.iter().filter(move |c| c.with_project && c.project == project);
+        commands.map(|c| (c, self.tabs.iter().any(|t| t.saved == Some(c.id))))
     }
 }
 
@@ -148,6 +166,12 @@ pub enum Request {
     DiaryDays { days: u32 },
     /// The user is looking at this terminal. Since revision 9.
     Seen { id: u64 },
+    /// The commands that go with the project, or with none. Since revision 10.
+    StartProject { project: Option<u64> },
+    StopProject { project: Option<u64> },
+    Reopen { on: bool },
+    /// If another version was installed, become that one. Since revision 11, as the one above.
+    Update,
     /// End every terminal and the daemon. Must keep working across protocols.
     Shutdown,
 }
@@ -166,6 +190,8 @@ pub enum Reply {
     Resized { id: u64, cols: u16, lines: u16 },
     /// Something failed. With `tab`, it is about the command typed in there.
     Notice { title: String, body: String, tab: Option<u64> },
+    /// About to become another version: connect again.
+    Updating,
     /// A request could not be carried out.
     Problem { text: String },
 }
