@@ -1,6 +1,7 @@
 //! GTK widget that draws a session and feeds it keyboard and mouse input.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use adw::prelude::*;
@@ -19,9 +20,12 @@ use covo_core::session::paste;
 
 use crate::find::{self, Link};
 use crate::keys;
+use crate::open;
 use crate::remote::Remote;
 
 const PAD: f32 = 8.;
+/// Characters shown of a text about to be pasted.
+const SHOWN: usize = 5000;
 /// Text being looked for: all of it, and the one in turn.
 const FOUND: gdk::RGBA = gdk::RGBA::new(0.96, 0.76, 0.07, 0.35);
 const FOUND_CURRENT: gdk::RGBA = gdk::RGBA::new(1., 0.47, 0., 0.65);
@@ -67,12 +71,15 @@ mod imp {
         /// as output comes.
         pub(super) search: RefCell<Option<(String, RegexSearch)>>,
         pub(super) links: RefCell<RegexSearch>,
+        pub(super) names: RefCell<RegexSearch>,
+        /// Where programs in it look for files.
+        pub(super) folders: RefCell<Vec<PathBuf>>,
         pub(super) pointer: Cell<Option<(f64, f64)>>,
         pub(super) ctrl: Cell<bool>,
         /// Under the pointer while Ctrl is held.
         pub(super) link: RefCell<Option<Link>>,
-        /// Pressed with Ctrl, opened on release.
-        pub(super) pressed_link: RefCell<Option<Link>>,
+        /// Pressed with Ctrl, opened on release. With Shift, its folder is.
+        pub(super) pressed_link: RefCell<Option<(Link, bool)>>,
     }
 
     impl Default for TermView {
@@ -93,6 +100,8 @@ mod imp {
                 zoom: Cell::new(1.),
                 search: RefCell::default(),
                 links: RefCell::new(find::links()),
+                names: RefCell::new(find::names()),
+                folders: RefCell::default(),
                 pointer: Cell::default(),
                 ctrl: Cell::default(),
                 link: RefCell::default(),
@@ -312,7 +321,21 @@ impl TermView {
             return None;
         }
         let line = Line(line as i32 - term.grid().display_offset() as i32);
-        find::link_at(&term, Point::new(line, Column(col as usize)), &mut self.imp().links.borrow_mut())
+        let point = Point::new(line, Column(col as usize));
+        let link = find::link_at(&term, point, &mut self.imp().links.borrow_mut());
+        link.or_else(|| {
+            let folders = self.imp().folders.borrow();
+            // Nowhere to look: what is shown comes from another computer.
+            if folders.is_empty() {
+                return None;
+            }
+            let exists = |name: &str| find::exists(name, &folders);
+            find::file_at(&term, point, &mut self.imp().names.borrow_mut(), exists)
+        })
+    }
+
+    pub fn set_folders(&self, folders: Vec<PathBuf>) {
+        self.imp().folders.replace(folders);
     }
 
     /// The pointer, Ctrl or the contents changed.
@@ -324,8 +347,11 @@ impl TermView {
             return;
         }
         self.set_cursor_from_name(Some(if link.is_some() { "pointer" } else { "text" }));
-        let address = link.as_ref().filter(|l| l.disguised).map(|l| l.uri.as_str());
-        self.set_tooltip_text(address);
+        let tip = link.as_ref().and_then(|l| match &l.file {
+            Some(file) => Some(format!("{}\nWith Shift: show in its folder", file.path.display())),
+            None => l.disguised.then(|| l.uri.clone()),
+        });
+        self.set_tooltip_text(tip.as_deref());
         imp.link.replace(link);
         self.queue_draw();
     }
@@ -335,8 +361,13 @@ impl TermView {
         self.update_link();
     }
 
-    fn open_link(&self, link: &Link) {
+    fn open_link(&self, link: &Link, folder: bool) {
         let window = self.root().and_downcast::<gtk::Window>();
+        match &link.file {
+            Some(file) if folder => return open::reveal(&file.path, window.as_ref()),
+            Some(file) => return open::open(file, window.as_ref()),
+            None => (),
+        }
         gtk::UriLauncher::new(&link.uri).launch(window.as_ref(), gio::Cancellable::NONE, |result| {
             if let Err(error) = result {
                 eprintln!("cannot open the link: {error}");
@@ -471,10 +502,66 @@ impl TermView {
             async move {
                 if let Ok(Some(text)) = clipboard.read_text_future().await {
                     let mode = *view.session().term.lock().mode();
-                    view.type_bytes(paste(&text, mode));
+                    if runs_at_once(&text, mode) {
+                        view.ask_paste(text.into());
+                    } else {
+                        view.type_bytes(paste(&text, mode));
+                    }
                 }
             }
         ));
+    }
+
+    /// Show what is about to run before it does.
+    fn ask_paste(&self, text: String) {
+        let lines = text.trim_end().lines().count().max(1);
+        let heading = match lines {
+            1 => "Paste and run this?".to_owned(),
+            n => format!("Paste and run {n} lines?"),
+        };
+        let dialog = adw::AlertDialog::new(
+            Some(&heading),
+            Some("The program in this terminal takes each line right away, as if you pressed Enter."),
+        );
+        let shown: String = text.trim_end().chars().take(SHOWN).map(visible).collect();
+        let label = gtk::Label::builder()
+            .label(if text.chars().count() > SHOWN { format!("{shown}…") } else { shown })
+            .css_classes(["monospace"])
+            .xalign(0.)
+            .yalign(0.)
+            .margin_top(10)
+            .margin_bottom(10)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        let scrolled = gtk::ScrolledWindow::builder()
+            .child(&label)
+            .css_classes(["card"])
+            .propagate_natural_height(true)
+            .max_content_height(240)
+            .build();
+        dialog.set_extra_child(Some(&scrolled));
+        dialog.set_prefer_wide_layout(true);
+        dialog.set_content_width(520);
+        dialog.add_responses(&[("cancel", "Cancel"), ("paste", "Paste and run")]);
+        dialog.set_response_appearance("paste", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.connect_response(
+            None,
+            glib::clone!(
+                #[weak(rename_to = view)]
+                self,
+                move |_, response| {
+                    if response == "paste" {
+                        let mode = *view.session().term.lock().mode();
+                        view.type_bytes(paste(&text, mode));
+                    }
+                    view.grab_focus();
+                }
+            ),
+        );
+        dialog.present(Some(self));
     }
 
     // ---- Mouse -----------------------------------------------------------
@@ -535,6 +622,7 @@ impl TermView {
         let model = gio::Menu::new();
         model.append(Some("Copy"), Some("win.copy"));
         model.append(Some("Paste"), Some("win.paste"));
+        model.append(Some("Copy last output"), Some("win.copy-output"));
         let menu = gtk::PopoverMenu::from_model(Some(&model));
         menu.set_has_arrow(false);
         menu.set_halign(gtk::Align::Start);
@@ -567,8 +655,9 @@ impl TermView {
         // Before the program running inside, which could not open it anyway.
         if button == 1 && state.contains(gdk::ModifierType::CONTROL_MASK) {
             let link = self.link_at(x, y);
-            if link.is_some() {
-                self.imp().pressed_link.replace(link);
+            if let Some(link) = link {
+                let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+                self.imp().pressed_link.replace(Some((link, shift)));
                 return;
             }
         }
@@ -649,9 +738,9 @@ impl TermView {
     }
 
     fn released(&self, x: f64, y: f64) {
-        if let Some(link) = self.imp().pressed_link.take() {
+        if let Some((link, shift)) = self.imp().pressed_link.take() {
             if self.link_at(x, y).is_some_and(|l| l.uri == link.uri) {
-                self.open_link(&link);
+                self.open_link(&link, shift);
             }
             return;
         }
@@ -1035,6 +1124,23 @@ impl TermView {
             width as i32,
             m.height as i32,
         ));
+    }
+}
+
+/// Shells that take a paste as such wait for Enter; the others run it line by line. Programs
+/// that take the whole screen are not shells.
+fn runs_at_once(text: &str, mode: TermMode) -> bool {
+    text.contains(['\n', '\r']) && !mode.intersects(TermMode::BRACKETED_PASTE | TermMode::ALT_SCREEN)
+}
+
+/// What would hide part of the text, made visible.
+fn visible(c: char) -> char {
+    match c {
+        '\n' | '\t' => c,
+        '\r' => '\n',
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => '�',
+        c if c.is_control() => '�',
+        c => c,
     }
 }
 

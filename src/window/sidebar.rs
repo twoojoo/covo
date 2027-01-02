@@ -1154,6 +1154,7 @@ mod tests {
             outcome: None,
             ports: Vec::new(),
             root: 0,
+            used: true,
         }
     }
 

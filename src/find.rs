@@ -1,14 +1,19 @@
-//! Finding text and links in what a terminal shows.
+//! Finding text, links and names of files in what a terminal shows.
+
+use std::path::{Path, PathBuf};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Direction, Line, Point};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 
 /// Lines looked at beyond the edges, for text that wraps across them.
 const MARGIN: i32 = 100;
 const LINK: &str = r#"(?i:https?://|mailto:)[^\x00-\x20\x7f-\x{a0}<>"`{}|\\^⟨⟩]+"#;
+
+/// What may be the name of a file: no spaces, quotes or lines of tables and trees.
+const NAME: &str = r#"[^\x00-\x20\x7f-\x{a0}"'`<>|\x{2500}-\x{259f}]+"#;
 
 /// Part of a line: its number, first column and the one after the last.
 pub type Span = (i32, usize, usize);
@@ -19,6 +24,16 @@ pub struct Link {
     pub spans: Vec<Span>,
     /// The text is whatever the program chose, so it may lie about the address.
     pub disguised: bool,
+    /// It is a file, not an address.
+    pub file: Option<Place>,
+}
+
+/// A file or a folder, and where to look in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub path: PathBuf,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
 }
 
 /// Look for the text as it is. Alacritty ignores case unless there are capitals.
@@ -38,6 +53,10 @@ pub fn text(query: &str) -> Option<RegexSearch> {
 
 pub fn links() -> RegexSearch {
     RegexSearch::new(LINK).expect("the pattern is valid")
+}
+
+pub fn names() -> RegexSearch {
+    RegexSearch::new(NAME).expect("the pattern is valid")
 }
 
 /// Everything that matches on the visible lines.
@@ -85,7 +104,7 @@ pub fn link_at<T>(term: &Term<T>, point: Point, regex: &mut RegexSearch) -> Opti
                 _ => spans.push((line, col, col + 1)),
             }
         }
-        return Some(Link { uri: link.uri().to_owned(), spans, disguised: true });
+        return Some(Link { uri: link.uri().to_owned(), spans, disguised: true, file: None });
     }
 
     let found = visible(term, regex).into_iter().find(|m| m.contains(&point))?;
@@ -93,13 +112,125 @@ pub fn link_at<T>(term: &Term<T>, point: Point, regex: &mut RegexSearch) -> Opti
     let uri = trim(&text);
     // Every character left out takes one column: they are all ASCII.
     let extra = text.len() - uri.len();
-    let end = found.end().sub(term, alacritty_terminal::index::Boundary::Grid, extra);
+    let end = found.end().sub(term, Boundary::Grid, extra);
     let shown = (*found.start()..=end).contains(&point) && is_safe(uri);
     shown.then(|| Link {
         uri: uri.to_owned(),
         spans: spans(term, *found.start(), end),
         disguised: false,
+        file: None,
     })
+}
+
+/// The file named at a point. `exists` tells where a name leads, if anywhere.
+pub fn file_at<T>(
+    term: &Term<T>,
+    point: Point,
+    regex: &mut RegexSearch,
+    exists: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<Link> {
+    let found = visible(term, regex).into_iter().find(|m| m.contains(&point))?;
+    let text = term.bounds_to_string(*found.start(), *found.end());
+    let (from, to, mut place) = named(&text, exists)?;
+    if place.line.is_none() && to == text.len() {
+        // As Python does: File "a.py", line 12
+        let rest = term.bounds_to_string(*found.end(), term.line_search_right(*found.end()));
+        let number = rest.split_once("\", line ").filter(|(name, _)| text.ends_with(name));
+        place.line = number.and_then(|(_, n)| digits(n)).map(|(n, _)| n);
+    }
+    // Every character left out before it takes one column: see `named`.
+    let start = found.start().add(term, Boundary::Grid, from);
+    let mut end = start;
+    for _ in text[from..to].chars().skip(1) {
+        let wide = term.grid()[end].flags.contains(Flags::WIDE_CHAR);
+        end = end.add(term, Boundary::Grid, 1 + usize::from(wide));
+        if term.grid()[end].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            end = end.add(term, Boundary::Grid, 1);
+        }
+    }
+    let end = end.min(*found.end());
+    (start..=end).contains(&point).then(|| Link {
+        uri: text[from..to].to_owned(),
+        spans: spans(term, start, end),
+        disguised: false,
+        file: Some(place),
+    })
+}
+
+/// Where a file's name is in a word, with its line and column: "(src/a.rs:12:5)." Only ASCII
+/// is left out before it.
+fn named(
+    word: &str,
+    exists: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<(usize, usize, Place)> {
+    let mut starts = vec![0];
+    let opening = word.len() - word.trim_start_matches(['(', '[', '{', '@', ',', ':']).len();
+    starts.push(opening);
+    // --config=a.json
+    starts.extend(word.find('=').filter(|at| word[..*at].is_ascii()).map(|at| at + 1));
+    // As git and Node write them.
+    for prefix in ["a/", "b/", "file://"] {
+        if word[opening..].starts_with(prefix) {
+            starts.push(opening + prefix.len());
+        }
+    }
+    starts.dedup();
+    for from in starts {
+        let whole = &word[from..];
+        let trimmed = trim(whole).trim_end_matches(['}', ']', ')']);
+        let plain = |text: &str| {
+            // Dots and slashes alone are hardly ever meant as folders.
+            let meant = text.chars().any(|c| !matches!(c, '.' | '/' | '~' | '*' | '-'));
+            exists(text).filter(|_| meant)
+        };
+        for text in [whole, trim(whole), trimmed] {
+            if let Some(path) = plain(text) {
+                return Some((from, from + text.len(), Place { path, line: None, column: None }));
+            }
+        }
+        // "a.rs:12:5", "a.rs:12:text", "a.rs:text", "a.ts(12,5)"
+        for (at, mark) in whole.match_indices([':', '(']).take(8) {
+            let Some(path) = plain(&whole[..at]) else { continue };
+            let after = &whole[at + 1..];
+            let mut place = Place { path, line: None, column: None };
+            let mut to = at;
+            if let Some((line, length)) = digits(after) {
+                place.line = Some(line);
+                to = at + 1 + length;
+                let between = if mark == ":" { ':' } else { ',' };
+                if let Some((column, more)) = whole[to..].strip_prefix(between).and_then(digits) {
+                    place.column = Some(column);
+                    to += 1 + more;
+                }
+                if mark == "(" && whole[to..].starts_with(')') {
+                    to += 1;
+                }
+            }
+            return Some((from, from + to, place));
+        }
+    }
+    None
+}
+
+/// The number at the start, and how long it is.
+fn digits(text: &str) -> Option<(u32, usize)> {
+    let length = text.bytes().take_while(u8::is_ascii_digit).count();
+    Some((text[..length].parse().ok().filter(|n| *n > 0)?, length))
+}
+
+/// Look for a file as a program in one of these folders would name it.
+pub fn exists(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+    let name = match name.strip_prefix("~/") {
+        Some(rest) => Path::new(&std::env::var_os("HOME")?).join(rest),
+        None => PathBuf::from(name),
+    };
+    let found = if name.is_absolute() {
+        Some(name).filter(|n| n.exists())
+    } else {
+        folders.iter().map(|f| f.join(&name)).find(|p| p.exists())
+    };
+    // Without "..", for who opens it.
+    found.and_then(|f| std::path::absolute(f).ok())
 }
 
 /// Leave out what belongs to the sentence around: "(see http://a.b)."
@@ -180,6 +311,46 @@ mod tests {
         assert_eq!(wrapped, (uri("https://example.com/abcdef?g=1"), vec![(0, 3, 20), (1, 0, 13)]));
         assert_eq!(at("file:///etc/passwd", 0, 3), None);
         assert_eq!(at("http://", 0, 3), None);
+    }
+
+    #[test]
+    fn files() {
+        let there = ["src/a.rs", "a.py", "x", "/etc/hosts", "c.ts", "odd:1", "è.rs", "src"];
+        let exists = |name: &str| there.contains(&name).then(|| PathBuf::from(name));
+        let place = |path: &str, line, column| Place { path: path.into(), line, column };
+        let word = |text: &str| named(text, exists).map(|(from, to, p)| (text[from..to].to_owned(), p));
+        for (text, shown, line, column) in [
+            ("src/a.rs", "src/a.rs", None, None),
+            ("src/a.rs:12:5", "src/a.rs:12:5", Some(12), Some(5)),
+            ("(src/a.rs:12).", "src/a.rs:12", Some(12), None),
+            ("src/a.rs:12:let", "src/a.rs:12", Some(12), None),
+            ("src/a.rs:let", "src/a.rs", None, None),
+            ("--file=src/a.rs,", "src/a.rs", None, None),
+            ("b/src/a.rs", "src/a.rs", None, None),
+            ("file:///etc/hosts:3:1", "/etc/hosts:3:1", Some(3), Some(1)),
+            ("c.ts(4,7):", "c.ts(4,7)", Some(4), Some(7)),
+            ("odd:1", "odd:1", None, None),
+            ("[è.rs:2]", "è.rs:2", Some(2), None),
+        ] {
+            let path = there.iter().filter(|t| shown.starts_with(**t)).max_by_key(|t| t.len()).unwrap();
+            assert_eq!(word(text), Some((shown.to_owned(), place(path, line, column))), "{text}");
+        }
+        for text in ["no.rs", "..", "/", "//", "=", ":", "no.rs:12", "12:30"] {
+            assert_eq!(word(text), None, "{text}");
+        }
+
+        let at = |screen: &str, line, col| {
+            let term = term(screen);
+            let point = Point::new(Line(line), Column(col));
+            file_at(&term, point, &mut names(), exists).map(|l| (l.spans, l.file.unwrap()))
+        };
+        // Wrapped, and only on the name.
+        let found = at("at is (src/a.rs:123:4) b", 1, 0);
+        assert_eq!(found, Some((vec![(0, 7, 20), (1, 0, 1)], place("src/a.rs", Some(123), Some(4)))));
+        assert_eq!(at("at is (src/a.rs:123:4) b", 0, 6), None);
+        assert_eq!(at("x:12:let", 0, 6), None);
+        assert_eq!(at("x:你", 0, 0), Some((vec![(0, 0, 1)], place("x", None, None))));
+        assert_eq!(at("\"a.py\", line 31, in", 0, 2), Some((vec![(0, 1, 5)], place("a.py", Some(31), None))));
     }
 
     #[test]

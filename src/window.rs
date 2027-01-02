@@ -102,6 +102,8 @@ pub struct Covo {
     wants_folder: RefCell<Option<PathBuf>>,
     /// The user agreed to end the old daemon.
     restarting: Cell<Option<Instant>>,
+    /// Closed a moment ago, with the message that offers them back.
+    discarded: RefCell<Option<(adw::Toast, Vec<u64>)>>,
     /// While it is open.
     history: RefCell<Option<Rc<history::History>>>,
 }
@@ -327,6 +329,7 @@ impl Covo {
             wants_new: Cell::new(false),
             wants_folder: RefCell::default(),
             restarting: Cell::default(),
+            discarded: RefCell::default(),
         });
         covo.setup();
         covo.setup_swipe(&sidebar);
@@ -369,6 +372,13 @@ impl Covo {
         action("paste", &["<Ctrl><Shift>v"], |c| {
             if let Some(tab) = c.selected() {
                 tab.view.paste()
+            }
+        });
+        action("copy-output", &["<Ctrl><Shift>l"], |c| {
+            if c.revision.get() < 12 {
+                c.toast("To use it, finish the update: Menu > Stop everything and quit");
+            } else if let Some(tab) = c.selected() {
+                c.request(Request::CopyOutput { id: tab.id });
             }
         });
         action("history", &["<Ctrl><Shift>h"], |c| c.show_history(None));
@@ -603,6 +613,9 @@ impl Covo {
             News::Changed(id) => {
                 if let Some(tab) = self.tab(id) {
                     tab.view.refresh();
+                } else if let Some(link) = &*self.link.borrow() {
+                    // Just closed. If it comes back it must start afresh.
+                    link.forget(id);
                 }
             }
             News::Clipboard(text) => self.window.clipboard().set_text(&text),
@@ -631,6 +644,7 @@ impl Covo {
             }
             News::Reply(Reply::Select { id }) => self.show_asked(id),
             News::Reply(Reply::Notice { title, body, tab }) => self.notice(&title, &body, tab),
+            News::Reply(Reply::Output { text, cut }) => self.copy_output(&text, cut),
             News::Reply(Reply::Problem { text }) => {
                 self.wants_beside.set(None);
                 self.toast(&text);
@@ -1135,6 +1149,10 @@ impl Covo {
             self.toast(&format!("“{name}” keeps running: find it in Commands"));
             return;
         }
+        if self.revision.get() >= 12 && tab.info().used {
+            self.discard(tab);
+            return;
+        }
         if !tab.running() {
             self.request(Request::Close { id });
             return;
@@ -1146,6 +1164,73 @@ impl Covo {
             "Close",
             move || covo.request(Request::Close { id }),
         );
+    }
+
+    /// Close, leaving some time to undo it.
+    fn discard(self: &Rc<Self>, tab: &Rc<Tab>) {
+        self.request(Request::Discard { id: tab.id });
+        let mut discarded = self.discarded.borrow_mut();
+        if let Some((toast, ids)) = &mut *discarded {
+            ids.push(tab.id);
+            toast.set_title(&format!("{} terminals closed", ids.len()));
+            let toast = toast.clone();
+            drop(discarded);
+            // Starts its time again.
+            self.toasts.add_toast(toast);
+            return;
+        }
+        let name = tab.info().name.clone();
+        // What matters is at the end of the message.
+        let name = match name.char_indices().nth(32) {
+            Some((at, _)) => format!("{}…", name[..at].trim_end()),
+            None => name,
+        };
+        let title = match tab.running() {
+            true => format!("“{name}” closed, about to be stopped"),
+            false => format!("“{name}” closed"),
+        };
+        let toast = adw::Toast::builder()
+            .title(title)
+            .use_markup(false)
+            .button_label("Undo")
+            .timeout(8)
+            .priority(adw::ToastPriority::High)
+            .build();
+        let covo = Rc::downgrade(self);
+        toast.connect_button_clicked(move |_| {
+            if let Some(covo) = covo.upgrade() {
+                covo.end_discarded(|id| Request::Recover { id });
+            }
+        });
+        let covo = Rc::downgrade(self);
+        toast.connect_dismissed(move |_| {
+            if let Some(covo) = covo.upgrade() {
+                covo.end_discarded(|id| Request::Close { id });
+            }
+        });
+        *discarded = Some((toast.clone(), vec![tab.id]));
+        drop(discarded);
+        self.toasts.add_toast(toast);
+    }
+
+    fn end_discarded(&self, request: fn(u64) -> Request) {
+        let discarded = self.discarded.take();
+        for id in discarded.into_iter().flat_map(|d| d.1) {
+            self.request(request(id));
+        }
+    }
+
+    fn copy_output(&self, text: &str, cut: bool) {
+        if text.is_empty() {
+            self.toast("The last command printed nothing");
+            return;
+        }
+        self.window.clipboard().set_text(text);
+        self.toast(&match text.lines().count() {
+            1 => "Output copied: 1 line".to_owned(),
+            n if cut => format!("Output copied: the last {n} lines"),
+            n => format!("Output copied: {n} lines"),
+        });
     }
 
     fn ask_stop_all(self: &Rc<Self>) {
@@ -1480,12 +1565,23 @@ impl Covo {
             Status::Waiting => "Stopped, restarting soon".to_owned(),
             Status::Failed(status) => format!("Failed (code {status})"),
         };
+        tab.view.set_folders(self.folders_of(&info));
         sidebar::set_ports(&tab.port, &info.ports);
         sidebar::set_state(&tab.dot, Some(sidebar::Health::of(&info)));
         tab.row.set_tooltip_text(Some(&format!("{}\n{state}", info.name)));
         if self.shown.get().front == Some(tab.id) {
             self.update_header(tab);
         }
+    }
+
+    /// Where the files named in a terminal are. Nowhere, if it shows another computer.
+    fn folders_of(&self, info: &TabInfo) -> Vec<PathBuf> {
+        let first = info.command.as_deref().and_then(|c| c.split_whitespace().next());
+        if info.status == Status::Running && matches!(first, Some("ssh" | "mosh")) {
+            return Vec::new();
+        }
+        let project = self.project_named(info.project).map(|p| expand(&p.folder));
+        info.folder.clone().into_iter().chain(project).collect()
     }
 
     fn update_header(&self, tab: &Rc<Tab>) {

@@ -604,6 +604,12 @@ impl Session {
         screen.stale = false;
     }
 
+    pub fn unwatch(&self) {
+        let mut screen = self.screen();
+        screen.watcher = None;
+        screen.stale = false;
+    }
+
     /// Whether the window missed some output and needs the whole screen again.
     pub fn is_stale(&self) -> bool {
         self.screen().stale
@@ -650,6 +656,11 @@ impl Session {
     pub fn take_output(&self) -> Option<Capture> {
         let mut screen = self.screen();
         screen.captured.pop_front().or_else(|| screen.capture.take())
+    }
+
+    /// Output so far of the command that is running.
+    pub fn output(&self) -> Option<Capture> {
+        self.screen().capture.clone()
     }
 
     /// Changes whenever something is printed.

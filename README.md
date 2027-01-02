@@ -86,7 +86,15 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
   commands always tell.
 - **Find** (`Ctrl+Shift+F`) looks for text in the current terminal, history included. Case
   matters only if you type capitals.
-- `Ctrl+click` opens links: web and mail addresses only.
+- `Ctrl+click` opens links, and the files that programs name: `src/main.rs:42` opens at that
+  line in VS Code, Cursor, Zed, Sublime Text, Kate and a few others, from the beginning in the rest.
+  It is the app that the system uses for that kind of text. `Ctrl+Shift+click` shows the file in its folder instead.
+- **Copy last output** (`Ctrl+Shift+L`) copies all that the last command printed, or the one
+  running so far. Not for commands that started with a space.
+- **Undo** brings back a terminal you just closed, with what was running in it: that is
+  stopped only when the message goes away, after 8 seconds.
+- Covo asks before pasting several lines, or one that ends with a new line, where they would run
+  right away. bash, zsh and fish wait for Enter by themselves, so there it does not ask.
 - **Go to** (`Ctrl+K`) reaches any terminal, command or project with a few letters. Type a
   port to see who has it, even outside Covo, or `:` to list those of your terminals.
 - Terminals you never typed in close after 1 minute. Change it in **Menu > Close unused
@@ -124,7 +132,9 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 | `Ctrl+Shift+F` | Find; then `Enter` / `Shift+Enter` for older / newer, `Esc` to close |
 | `Ctrl+Shift+H` | History of commands and their output |
 | `Ctrl+K` | Go to a terminal, command or project |
-| `Ctrl+click` | Open a link |
+| `Ctrl+Shift+L` | Copy the output of the last command |
+| `Ctrl+click` | Open a link or a file |
+| `Ctrl+Shift+click` | Show a file in its folder |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Larger / smaller / normal text |
 | `Ctrl+Shift+Q` | Close the window (terminals go on) |
 
@@ -217,6 +227,8 @@ tries them on clean systems and `scripts/key.sh` signs them.
 - `Ctrl+K` does not reach the shell, where it would delete to the end of the line. With
   projects, neither does `Alt` with a digit, which would repeat the next key.
 - Commands with a leading space, hidden from the history, do not name the terminal.
+- Files are looked for from the terminal's folder, then from its project's. Names with spaces
+  are not recognized, nor is anything while `ssh` runs.
 
 ## License
 

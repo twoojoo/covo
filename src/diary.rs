@@ -78,7 +78,7 @@ impl Entry {
 }
 
 /// Output of a running command.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Capture {
     bytes: Vec<u8>,
     cut: bool,
@@ -97,6 +97,10 @@ pub struct FrozenCapture {
 impl Capture {
     pub fn new(secret: bool) -> Self {
         Self { secret, ..Default::default() }
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.secret
     }
 
     pub fn freeze(&self, blobs: &mut Blobs) -> FrozenCapture {
@@ -129,7 +133,7 @@ impl Capture {
 
     /// As it would look on a terminal: progress bars leave their last state, programs that
     /// take the whole screen leave nothing.
-    fn text(mut self, size: Size) -> (String, bool) {
+    pub fn text(mut self, size: Size) -> (String, bool) {
         self.shorten();
         let config = Config { scrolling_history: MOST_LINES, ..Default::default() };
         let mut term = Term::new(config, &size, VoidListener);

@@ -1280,6 +1280,7 @@ mod tests {
             project: None,
             ports: Vec::new(),
             root: 0,
+            used: true,
             asking: None,
             outcome: None,
         };

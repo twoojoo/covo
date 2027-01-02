@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::ask::{self, Answer, Ask};
 use crate::colors::Palette;
 use crate::proto::{self, FrameReader, INPUT, JSON, PROTOCOL, REVISION, Reply, Request, Size, State, Status};
-use crate::diary::{self, Entry};
+use crate::diary::{self, Capture, Entry, FrozenCapture};
 use crate::handover::{self, Blobs};
 use crate::reopen::{self, Terminal};
 use crate::ports::{self, Holder, Ports};
@@ -62,6 +62,9 @@ const ASLEEP: i64 = 60;
 const NOTIFY_AFTER: u32 = 5;
 /// How often the terminals are written down, to open them again after a shutdown.
 const SAVE_EVERY: Duration = Duration::from_secs(15);
+
+/// How long a closed terminal can come back, if the window never says it is over.
+const DISCARD_LIMIT: Duration = Duration::from_secs(60);
 
 enum Message {
     Connected(UnixStream),
@@ -124,6 +127,10 @@ struct Tab {
     secret: bool,
     /// Opened again after a shutdown, and nothing was run in it since.
     reopened: Option<Reopened>,
+    /// The user closed it, and may still change their mind.
+    discarded: Option<Instant>,
+    /// What the last command printed.
+    last: Option<Capture>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -168,6 +175,7 @@ struct FrozenTab {
     ports: Vec<u16>,
     secret: bool,
     reopened: Option<Reopened>,
+    last: Option<FrozenCapture>,
 }
 
 /// Everything the next version needs to go on from here. Fields may be added, with a
@@ -322,6 +330,7 @@ impl Tab {
             outcome: self.program.outcome(),
             ports: self.ports.clone(),
             root: self.session.shell_pid,
+            used: self.used,
         }
     }
 
@@ -671,6 +680,7 @@ impl Daemon {
                 text: r.text.clone(),
                 running: r.running.clone(),
             }),
+            last: t.last.as_ref().map(|l| l.freeze(&mut blobs)),
         });
         let left = |at: Instant| at.saturating_duration_since(now).as_millis() as u64;
         let timer = |timer: &Timer| match *timer {
@@ -759,6 +769,9 @@ impl Daemon {
                 ports: t.ports,
                 secret: t.secret,
                 reopened: t.reopened,
+                // Gone with the window, which leaves before an update.
+                discarded: None,
+                last: t.last.map(|l| Capture::thaw(&l, blobs)),
             });
         }
         self.selected = frozen.selected;
@@ -785,7 +798,7 @@ impl Daemon {
         }
         let keep_text = self.saved.diary_days > 0;
         // Saved commands have their own ways to start again.
-        let worth = |t: &&Tab| t.saved.is_none() && t.used;
+        let worth = |t: &&Tab| t.saved.is_none() && t.used && t.discarded.is_none();
         let terminals = self.tabs.iter().filter(worth).map(|t| {
             let running = t.draft.as_ref().filter(|_| t.running()).map(|d| d.command.clone());
             let terminal = Terminal {
@@ -920,7 +933,7 @@ impl Daemon {
         let mut kept: Vec<_> = self.kept.iter().copied().collect();
         kept.sort();
         State {
-            tabs: self.tabs.iter_mut().map(Tab::info).collect(),
+            tabs: self.tabs.iter_mut().filter(|t| t.discarded.is_none()).map(Tab::info).collect(),
             selected: self.selected,
             commands: self.saved.commands.clone(),
             projects: self.saved.projects.clone(),
@@ -959,6 +972,8 @@ impl Daemon {
                 if let Some(client) = self.client.take() {
                     client.close();
                 }
+                // Nobody is left to ask for them back.
+                self.close_discarded(Duration::ZERO);
             }
             Message::CaughtUp(from) if current(from) => {
                 if let Some(client) = self.client.clone() {
@@ -1073,6 +1088,22 @@ impl Daemon {
                 self.release(id);
                 self.close(id);
             }
+            Request::Discard { id } => {
+                self.release(id);
+                if let Some(tab) = self.tab(id) {
+                    tab.discarded = Some(Instant::now());
+                    tab.session.unwatch();
+                }
+                self.selected = self.selected.filter(|s| *s != id);
+            }
+            Request::Recover { id } => match self.tab(id) {
+                Some(tab) => {
+                    tab.discarded = None;
+                    self.select = Some(id);
+                }
+                None => self.problem("It had already ended".into()),
+            },
+            Request::CopyOutput { id } => self.copy_output(id),
             Request::Hide { id } => {
                 if let Some(tab) = self.tab(id) {
                     tab.hidden = true;
@@ -1198,6 +1229,11 @@ impl Daemon {
             | Ask::Restart { command }
             | Ask::Output { command } => command,
         };
+        if matches!(ask, Ask::Start { .. } | Ask::Restart { .. })
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.saved_id() == Some(command))
+        {
+            tab.discarded = None;
+        }
         let tab = self.tabs.iter().find(|t| t.saved_id() == Some(command));
         match (ask, tab.map(|t| (t.id, t.status))) {
             (Ask::Output { .. }, Some(_)) => {
@@ -1230,6 +1266,25 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    fn copy_output(&self, id: u64) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let output = if tab.running() { tab.session.output() } else { tab.last.clone() };
+        let problem = match output {
+            Some(output) if output.is_secret() => {
+                "The command started with a space, so its output is not kept"
+            }
+            Some(output) => {
+                let (text, cut) = output.text(tab.size);
+                return self.reply(&Reply::Output { text, cut });
+            }
+            None if tab.saved.is_none() && tab.session.hook != Hook::Working => {
+                "With this shell Covo cannot tell where an output begins"
+            }
+            None => "No command has run here yet",
+        };
+        self.problem(problem.into());
     }
 
     /// Commands that start and stop along with a project: id and name.
@@ -1317,6 +1372,7 @@ impl Daemon {
                     self.check_asking(index);
                 }
                 self.close_unused();
+                self.close_discarded(DISCARD_LIMIT);
                 self.start_scheduled();
                 self.update_ports();
                 if self.stored.elapsed() >= SAVE_EVERY {
@@ -1464,6 +1520,8 @@ impl Daemon {
             ports: Vec::new(),
             secret: false,
             reopened: None,
+            discarded: None,
+            last: None,
         });
         if show {
             self.select = Some(id);
@@ -1482,6 +1540,7 @@ impl Daemon {
     fn record(&mut self, index: usize, status: Option<i32>, stopped: bool) {
         let tab = &mut self.tabs[index];
         let output = tab.session.take_output();
+        tab.last = output.clone();
         // Missing when the user hid the command from the shell's history.
         let (Some(draft), Some(output)) = (tab.draft.take(), output) else { return };
         if self.saved.diary_days == 0 {
@@ -1509,6 +1568,15 @@ impl Daemon {
         self.tabs.retain(|t| t.id != id);
         if self.selected == Some(id) {
             self.selected = None;
+        }
+    }
+
+    /// Those the user closed at least this long ago. The window does it earlier.
+    fn close_discarded(&mut self, limit: Duration) {
+        let over = |t: &&Tab| t.discarded.is_some_and(|at| at.elapsed() >= limit);
+        let ids: Vec<_> = self.tabs.iter().filter(over).map(|t| t.id).collect();
+        for id in ids {
+            self.close(id);
         }
     }
 
@@ -1579,7 +1647,7 @@ impl Daemon {
         }
         if std::mem::take(&mut tab.restarting) {
             self.after(PROMPT_DELAY, Timer::RunAgain { tab: id });
-        } else if failed {
+        } else if failed && tab.discarded.is_none() {
             let title = format!("“{}” failed", tab.name());
             let port = self.busy_port(index);
             let reason = port.unwrap_or_else(|| format!("Exit code {status}"));
@@ -1660,6 +1728,9 @@ impl Daemon {
     /// Look at a running command that went quiet. While nothing happens this costs nothing.
     fn check_asking(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
+        if tab.discarded.is_some() {
+            return;
+        }
         if tab.running() && !tab.program.speaks {
             tab.look_for_question();
         }
@@ -1721,6 +1792,7 @@ impl Daemon {
     fn launch(&mut self, id: u64) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.saved_id() == Some(id)) {
             tab.hidden = false;
+            tab.discarded = None;
             self.select = Some(tab.id);
             return;
         }
@@ -1923,6 +1995,8 @@ impl Daemon {
             self.start_again(id);
             return;
         }
+        // Closed by the user: how it ends is no news.
+        let wanted = wanted || tab.discarded.is_some();
         let took = format!("Took {}", duration(tab.started.elapsed()));
         let tail = tab.session.tail(3);
         let kept = self.kept.contains(&command.id);

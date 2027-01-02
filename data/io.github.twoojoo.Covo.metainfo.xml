@@ -49,6 +49,16 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.1" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Undo brings back a terminal you just closed, with what was running in it</li>
+          <li>Ctrl+click opens the files that programs name, Ctrl+Shift+click shows them in their folder</li>
+          <li>Ctrl+Shift+L copies the output of the last command</li>
+          <li>Covo asks before pasting lines that would run right away</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.0" date="2027-01-02">
       <description>
         <ul>

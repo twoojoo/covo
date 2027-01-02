@@ -18,8 +18,9 @@ pub const PROTOCOL: u32 = 1;
 /// Raise when adding requests or settings: older daemons ignore the ones they do not know.
 /// 4 added `Command::notify`, 5 `TabInfo::asking`,
 /// 6 `Command::schedule`, 7 `Schedule::Cron`, 8 the diary, 9 `TabInfo::outcome`,
-/// 10 `Command::with_project` and `TabInfo::ports`, 11 updating in place and `State::reopen`.
-pub const REVISION: u32 = 11;
+/// 10 `Command::with_project` and `TabInfo::ports`, 11 updating in place and `State::reopen`,
+/// 12 undoing a close and copying the last output.
+pub const REVISION: u32 = 12;
 const MAX_FRAME: usize = 256 << 20;
 
 pub const JSON: u8 = b'J';
@@ -69,6 +70,9 @@ pub struct TabInfo {
     /// Its first process. Zero from daemons before revision 10.
     #[serde(default)]
     pub root: i32,
+    /// Whether anything was ever typed in it. Since revision 12.
+    #[serde(default)]
+    pub used: bool,
 }
 
 /// Everything the window shows besides the terminals' contents.
@@ -134,6 +138,13 @@ pub enum Request {
     },
     Launch { command: u64 },
     Close { id: u64 },
+    /// Close, but not right away: it goes on out of sight until `Close`, or until the window
+    /// leaves. Since revision 12, as the two after it.
+    Discard { id: u64 },
+    /// Undo that.
+    Recover { id: u64 },
+    /// What the last command printed, or the running one so far.
+    CopyOutput { id: u64 },
     Hide { id: u64 },
     Stop { id: u64 },
     Restart { id: u64 },
@@ -190,6 +201,8 @@ pub enum Reply {
     Resized { id: u64, cols: u16, lines: u16 },
     /// Something failed. With `tab`, it is about the command typed in there.
     Notice { title: String, body: String, tab: Option<u64> },
+    /// What `CopyOutput` asked for. With `cut`, the beginning is missing.
+    Output { text: String, cut: bool },
     /// About to become another version: connect again.
     Updating,
     /// A request could not be carried out.
