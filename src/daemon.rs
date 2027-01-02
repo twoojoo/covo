@@ -54,6 +54,8 @@ const STEADY: Duration = Duration::from_secs(60);
 const KEY_BELL: Duration = Duration::from_secs(2);
 /// How long to wait before passing on a bell, in case the command was about to end.
 const CALL_DELAY: Duration = Duration::from_millis(500);
+/// After a command ended, Enter was still meant for it for this long: do not run it again.
+const ENTER_DELAY: Duration = Duration::from_secs(1);
 /// Shortest time between two notifications about what a program says of itself.
 const STATUS_PAUSE: Duration = Duration::from_secs(5);
 /// How many times a quiet program is checked: it may start waiting a little after asking.
@@ -339,9 +341,14 @@ impl Tab {
             hidden: self.hidden,
             project: self.saved.as_ref().map_or(self.project, |s| s.project),
             asking: self.asking.now().filter(|_| self.running()).cloned(),
-            outcome: self.program.outcome(),
+            outcome: if self.ended() && self.status == Status::Idle {
+                let news = self.stops == 0 && !self.program.seen;
+                news.then_some(Outcome { failed: false, text: None })
+            } else {
+                self.program.outcome()
+            },
             ports: self.ports.clone(),
-            root: self.session.shell_pid,
+            root: self.session.root(),
             used: self.used,
         }
     }
@@ -374,6 +381,11 @@ impl Tab {
 
     fn running(&self) -> bool {
         self.status == Status::Running
+    }
+
+    /// Its saved command ended, and it stays open only to show the output.
+    fn ended(&self) -> bool {
+        self.saved.is_some() && matches!(self.status, Status::Idle | Status::Failed(_))
     }
 
     fn interrupt(&mut self) {
@@ -984,6 +996,12 @@ impl Daemon {
             Message::Request(from, request) if current(from) => self.request(request),
             Message::Input(from, id, bytes) if current(from) => {
                 if let Some(tab) = self.tab(id) {
+                    if tab.ended() {
+                        if bytes == b"\r" && tab.started.elapsed() >= ENTER_DELAY {
+                            self.run_again(id);
+                        }
+                        return;
+                    }
                     if tab.asking.typed(&bytes) {
                         tab.used = true;
                         tab.typing = true;
@@ -1150,6 +1168,7 @@ impl Daemon {
                 self.update_at_login(before);
                 self.failures.remove(&command);
                 self.set_run(command, None);
+                self.tabs.retain(|t| t.saved_id() != Some(command) || !t.ended());
                 // Its entry is gone, so a hidden terminal could not be reached.
                 for tab in self.tabs.iter_mut().filter(|t| t.saved_id() == Some(command)) {
                     tab.hidden = false;
@@ -1271,6 +1290,7 @@ impl Daemon {
                 Answer::Output { text: tab.map(|t| t.session.text()).unwrap_or_default() }
             }
             (Ask::Output { .. } | Ask::Stop { .. }, None) => Answer::Already,
+            (Ask::Stop { .. }, Some((_, Status::Idle | Status::Failed(_)))) => Answer::Already,
             (Ask::Stop { .. }, Some((id, _))) => {
                 self.stop(id);
                 Answer::Done
@@ -1467,7 +1487,7 @@ impl Daemon {
                 }
             }
             Timer::Retry { tab, session } => {
-                if self.tab(tab).is_some_and(|t| t.session_number == session) {
+                if self.tab(tab).is_some_and(|t| t.session_number == session && t.status == Status::Waiting) {
                     self.start_again(tab);
                 }
             }
@@ -1791,9 +1811,9 @@ impl Daemon {
     }
 
     fn update_ports(&mut self) {
-        if self.ports.update(self.tabs.iter().map(|t| t.session.shell_pid).collect()) {
+        if self.ports.update(self.tabs.iter().map(|t| t.session.root()).collect()) {
             for tab in &mut self.tabs {
-                tab.ports = self.ports.of(tab.session.shell_pid);
+                tab.ports = self.ports.of(tab.session.root());
             }
         }
     }
@@ -1812,13 +1832,13 @@ impl Daemon {
             }
         };
         let port = ports::busy(output, command)?;
-        let roots: Vec<_> = self.tabs.iter().map(|t| t.session.shell_pid).collect();
+        let roots: Vec<_> = self.tabs.iter().map(|t| t.session.root()).collect();
         let who = match ports::holder(port, &roots) {
-            Holder::Terminal(root) if root == tab.session.shell_pid => {
+            Holder::Terminal(root) if root == tab.session.root() => {
                 "a program started in the same terminal".to_owned()
             }
             Holder::Terminal(root) => {
-                let other = self.tabs.iter().find(|t| t.session.shell_pid == root)?;
+                let other = self.tabs.iter().find(|t| t.session.root() == root)?;
                 let project = other.saved.as_ref().map_or(other.project, |s| s.project);
                 let project = self.saved.projects.iter().find(|p| Some(p.id) == project);
                 let place = project.map(|p| format!(", in {}", p.name)).unwrap_or_default();
@@ -1902,7 +1922,7 @@ impl Daemon {
         let Some(tab) = self.tab(id) else { return };
         tab.restarting = false;
         if tab.status == Status::Waiting {
-            self.close(id);
+            self.end_waiting(id);
         } else {
             tab.interrupt();
         }
@@ -1911,6 +1931,7 @@ impl Daemon {
     fn restart(&mut self, id: u64) {
         let Some(tab) = self.tab(id) else { return };
         match tab.status {
+            _ if tab.ended() => self.run_again(id),
             Status::Waiting => self.start_again(id),
             Status::Running => {
                 // Pressed again because the command ignores the signal: insist.
@@ -1923,12 +1944,16 @@ impl Daemon {
 
     // ---- Saved commands --------------------------------------------------
 
-    /// Start a saved command, or go to it when it is already running.
+    /// Start a saved command, or go to it when it is already running or its output is open.
     fn launch(&mut self, id: u64) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.saved_id() == Some(id)) {
             tab.hidden = false;
-            tab.discarded = None;
-            self.select = Some(tab.id);
+            let closed = tab.discarded.take().is_some();
+            let (tab, again) = (tab.id, closed && tab.ended());
+            self.select = Some(tab);
+            if again {
+                self.run_again(tab);
+            }
             return;
         }
         let Some(command) = self.saved.commands.iter().find(|c| c.id == id).cloned() else {
@@ -1971,7 +1996,7 @@ impl Daemon {
 
     fn remember_kept(&mut self) {
         let on = self.tabs.iter().filter_map(|t| {
-            let command = t.saved_id().filter(|id| self.kept.contains(id))?;
+            let command = t.saved_id().filter(|id| !t.ended() && self.kept.contains(id))?;
             Some(Kept { command, hidden: t.hidden })
         });
         if let Err(error) = self.lasting.set(on.collect()) {
@@ -2015,9 +2040,15 @@ impl Daemon {
                 continue;
             }
             self.set_run(id, Some(now));
-            // Still busy with the previous time.
-            if self.tabs.iter().any(|t| t.saved_id() == Some(id)) {
-                continue;
+            match self.tabs.iter().find(|t| t.saved_id() == Some(id)) {
+                Some(tab) if tab.ended() => {
+                    let tab = tab.id;
+                    self.run_again(tab);
+                    continue;
+                }
+                // Still busy with the previous time.
+                Some(_) => continue,
+                None => (),
             }
             self.start_unasked(id, false);
         }
@@ -2064,12 +2095,18 @@ impl Daemon {
 
     /// Pause or resume keep alive, leaving a running command alone.
     fn set_kept(&mut self, command: u64, keep: bool) {
+        let tab = self.tabs.iter().find(|t| t.saved_id() == Some(command) && !t.ended());
+        let tab = tab.map(|t| (t.id, t.status));
         if keep {
-            self.kept.insert(command);
+            if tab.is_some() {
+                self.kept.insert(command);
+            }
             return;
         }
         self.kept.remove(&command);
-        self.tabs.retain(|t| t.saved_id() != Some(command) || t.status != Status::Waiting);
+        if let Some((id, Status::Waiting)) = tab {
+            self.end_waiting(id);
+        }
     }
 
     fn put_command(&mut self, command: Command) {
@@ -2087,8 +2124,7 @@ impl Daemon {
             self.set_run(id, None);
         }
         // Only a change of the switch matters: a paused command stays paused.
-        let open = self.tabs.iter().any(|t| t.saved_id() == Some(id));
-        if open && before.is_some_and(|b| b != keep) {
+        if before.is_some_and(|b| b != keep) {
             self.set_kept(id, keep);
         }
         self.refresh_saved();
@@ -2103,6 +2139,54 @@ impl Daemon {
                 None => saved.project = saved.project.filter(|p| self.saved.has_project(*p)),
             }
         }
+    }
+
+    /// The user wants to see the output before the terminal goes. Unless they never saw the
+    /// terminal, or closed it: the output is in the history.
+    fn leave_open(&mut self, id: u64, status: Status, how: &str) {
+        let Some(tab) = self.tab(id) else { return };
+        if tab.hidden || tab.discarded.is_some() {
+            return self.close(id);
+        }
+        tab.status = status;
+        tab.restarting = false;
+        // When it ended, from now on.
+        tab.started = Instant::now();
+        // Closing it can be undone.
+        tab.used = true;
+        tab.asking = Asking::default();
+        tab.program = Program::default();
+        tab.ports.clear();
+        let color = if matches!(status, Status::Failed(_)) { "\x1b[31m" } else { "\x1b[2m" };
+        tab.session.print_end(&format!(
+            "{color}── {how}\x1b[0m\x1b[2m · Enter to run again, Ctrl+W to close ──"
+        ));
+    }
+
+    /// It was about to start again, and now it must not.
+    fn end_waiting(&mut self, id: u64) {
+        let Some(tab) = self.tab(id) else { return };
+        tab.stops = 1;
+        let status = match tab.session.exit_code() {
+            Some(code) if code != 0 && code != 130 => Status::Failed(code),
+            _ => Status::Idle,
+        };
+        self.leave_open(id, status, "Stopped");
+    }
+
+    /// Run a command that ended again, where its output is.
+    fn run_again(&mut self, id: u64) {
+        let Some(command) = self.tab(id).and_then(|t| t.saved.clone()) else { return };
+        // Better to keep the output than nothing.
+        if self.folder_of(&command).is_none() {
+            return;
+        }
+        self.failures.remove(&command.id);
+        self.retries.remove(&command.id);
+        if command.keep_alive {
+            self.kept.insert(command.id);
+        }
+        self.start_again(id);
     }
 
     /// Run the command of an ended terminal again, in its place.
@@ -2160,8 +2244,10 @@ impl Daemon {
         }
         // Closed by the user: how it ends is no news.
         let wanted = wanted || tab.discarded.is_some();
-        let took = format!("Took {}", duration(tab.started.elapsed()));
+        let took = duration(tab.started.elapsed());
         let tail = tab.session.tail(3);
+        // It will still be there, unless it is out of sight.
+        let shown = Some(id).filter(|_| !tab.hidden && tab.discarded.is_none());
         let kept = self.kept.contains(&command.id);
         if kept && steady {
             self.retries.remove(&command.id);
@@ -2176,7 +2262,7 @@ impl Daemon {
                 None => reason,
             };
             if !kept {
-                self.notice(format!("“{}” failed", command.name()), reason.clone(), None);
+                self.notice(format!("“{}” failed", command.name()), reason.clone(), shown);
             } else if retries + 1 == NOTIFY_AFTER {
                 // Bringing it back is routine: only tell when it does not help.
                 let title = format!("“{}” keeps stopping", command.name());
@@ -2185,12 +2271,18 @@ impl Daemon {
             self.failures.insert(command.id, reason);
         } else {
             if command.notify && !wanted && !kept {
-                self.notice(format!("“{}” finished", command.name()), took, None);
+                self.notice(format!("“{}” finished", command.name()), format!("Took {took}"), shown);
             }
             self.failures.remove(&command.id);
         }
         if !kept {
-            self.close(id);
+            let (status, how) = match status {
+                _ if wanted => (Status::Idle, format!("Stopped after {took}")),
+                0 => (Status::Idle, format!("Finished in {took}")),
+                _ => (Status::Failed(status), format!("Failed with code {status} after {took}")),
+            };
+            self.tabs[index].stops = u32::from(wanted);
+            self.leave_open(id, status, &how);
             return;
         }
 

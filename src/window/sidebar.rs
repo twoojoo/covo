@@ -53,6 +53,8 @@ pub(super) enum Health {
 struct CommandLook {
     command: Command,
     status: Option<Status>,
+    /// By the user.
+    stopped: bool,
     asking: Option<String>,
     outcome: Option<Outcome>,
     next: Option<i64>,
@@ -510,15 +512,17 @@ impl Covo {
     }
 
     fn command_row(self: &Rc<Self>, look: &CommandLook) -> gtk::ListBoxRow {
-        let CommandLook { command, status, asking, outcome, next, kept, failure, ports } = look;
+        let CommandLook { command, status, stopped, asking, outcome, next, kept, failure, ports } = look;
         let (id, kept) = (command.id, *kept);
         let waiting = *status == Some(Status::Waiting);
-        let running = status.is_some() && !waiting;
+        let ended = matches!(status, Some(Status::Idle | Status::Failed(_)));
+        let running = status.is_some() && !waiting && !ended;
         let health = match outcome {
             _ if waiting => Some(Health::Waiting),
             _ if asking.is_some() => Some(Health::Asking),
             Some(outcome) => Some(if outcome.failed { Health::Failed } else { Health::Done }),
             None if running => Some(Health::Running),
+            None if matches!(status, Some(Status::Failed(_))) => Some(Health::Failed),
             None => failure.as_ref().map(|_| Health::Failed),
         };
         let dot = dot();
@@ -530,6 +534,11 @@ impl Covo {
             start.set_pixel_size(12);
             lead.add_overlay(&start);
             lead.add_css_class("startable");
+        } else if *status == Some(Status::Idle) && !stopped {
+            let done = gtk::Image::from_icon_name("object-select-symbolic");
+            done.set_pixel_size(12);
+            lead.add_overlay(&done);
+            lead.add_css_class(if outcome.is_some() { "ended-news" } else { "ended" });
         }
         let label = gtk::Label::builder()
             .label(command.name())
@@ -567,6 +576,7 @@ impl Covo {
             _ if asking.is_some() => {
                 format!("Waiting for you: click to answer\n{}", asking.as_deref().unwrap_or_default())
             }
+            _ if *status == Some(Status::Idle) => "Ended: click to see the output".to_owned(),
             _ if outcome.is_some() => describe(outcome.as_ref()),
             (true, _) if kept => "Running, keep alive on".to_owned(),
             (true, _) if command.keep_alive => "Running, keep alive paused".to_owned(),
@@ -1125,6 +1135,7 @@ fn wanted_rows(state: &State, current: Option<u64>) -> Vec<(Entry, Look)> {
         let look = CommandLook {
             command: command.clone(),
             status: tab.map(|t| t.status),
+            stopped: tab.is_some_and(|t| t.ended() && t.stops > 0),
             asking: tab.and_then(|t| t.asking.clone()),
             outcome: tab.and_then(|t| t.outcome.clone()),
             next: state.next.iter().find(|n| n.0 == command.id).map(|n| n.1),
@@ -1291,6 +1302,11 @@ mod tests {
         // Running again: the old failure no longer matters.
         state.tabs.push(TabInfo { saved: Some(1), ..tab(22, "c1", Status::Running, Some(1)) });
         assert_eq!(look(&state, 1).worst, Some(Health::Running));
+
+        // It ended and its output is open: among the commands, not one more terminal.
+        state.tabs.last_mut().unwrap().status = Status::Failed(1);
+        let s = look(&state, 1);
+        assert_eq!((s.worst, s.open, s.problem.as_deref()), (Some(Health::Failed), 0, Some("c1 failed")));
 
         state.tabs.pop();
         state.failures.clear();

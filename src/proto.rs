@@ -114,11 +114,18 @@ impl State {
     }
 }
 
+impl TabInfo {
+    /// Its saved command ended, and it stays open only to show the output.
+    pub fn ended(&self) -> bool {
+        self.saved.is_some() && matches!(self.status, Status::Idle | Status::Failed(_))
+    }
+}
+
 impl State {
-    /// Those that start and stop along with a project, and whether each has a terminal.
+    /// Those that start and stop along with a project, and whether each is running.
     pub fn together(&self, project: Option<u64>) -> impl Iterator<Item = (&Command, bool)> {
         let commands = self.commands.iter().filter(move |c| c.with_project && c.project == project);
-        commands.map(|c| (c, self.tabs.iter().any(|t| t.saved == Some(c.id))))
+        commands.map(|c| (c, self.tabs.iter().any(|t| t.saved == Some(c.id) && !t.ended())))
     }
 }
 

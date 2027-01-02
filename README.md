@@ -22,9 +22,10 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 
 ### Commands
 
-- **Saved commands**, at the bottom of the sidebar, start with a click in a terminal of their own,
-  which closes when the command ends. If the command is already running, the click shows
-  it. **+** suggests the current terminal's command; the pencil,
+- **Saved commands**, at the bottom of the sidebar, start with a click in a terminal of their own.
+  If the command is already running, the click shows it. When it ends its output stays there,
+  and the click shows that too: `Enter` in the terminal or **⟳** runs it again, `Ctrl+W`
+  closes it. One that ran out of sight closes by itself: its output is in the history. **+** suggests the current terminal's command; the pencil,
   with the pointer on it, edits or deletes.
 - **Keep alive**, in the command's dialog: if it stops, Covo starts it again after 1 second,
   then 2, 4… up to 30 if it keeps stopping. The pause button next to the command suspends

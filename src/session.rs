@@ -681,6 +681,49 @@ impl Session {
             && text(cursor.column, term.last_column()).trim().is_empty()
     }
 
+    /// Write something of ours below all that the process left, once it has ended.
+    pub fn print_end(&self, text: &str) {
+        let mut screen = self.screen();
+        let Screen { term, parser, watcher, stale, received, .. } = &mut *screen;
+        if parser.sync_bytes_count() > 0 {
+            parser.stop_sync(term);
+        }
+        // It may have been killed before it could put things back: the other screen, the
+        // mouse, special keys, a part that scrolls by itself.
+        let mut out = "\x1b[?1049l\x1b[?1000;1002;1003;1004;1006;2004;1l\x1b>\x1b7\x1b[r\x1b8\x1b[0m".to_owned();
+        parser.advance(term, out.as_bytes());
+        let cursor = term.grid().cursor.point;
+        if cursor.column.0 > 0 {
+            out.push_str("\r\n");
+        } else if cursor.line.0 > 0 {
+            let above = cursor.line - 1;
+            let line = term.bounds_to_string(Point::new(above, Column(0)), Point::new(above, term.last_column()));
+            // Printed by an interactive bash as it ends.
+            if line.trim_end() == "exit" {
+                out.push_str("\x1b[A\x1b[2K");
+            }
+        }
+        out.push_str(&format!("\r\n{text}\x1b[0m\x1b[?25l"));
+        parser.advance(term, out.as_bytes());
+        *received += out.len() as u64;
+        if let Some(client) = watcher
+            && !*stale
+        {
+            client.push(proto::frame(OUTPUT, &[&self.tab.to_le_bytes(), out.as_bytes()]));
+        }
+    }
+
+    /// How the process ended, if it did.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit.get().copied()
+    }
+
+    /// The process that all the others in this terminal come from. Once it ended, its number
+    /// may belong to another one.
+    pub fn root(&self) -> i32 {
+        if self.exit.get().is_some() { -1 } else { self.shell_pid }
+    }
+
     /// Changes whenever something is printed.
     pub fn received(&self) -> u64 {
         self.screen().received

@@ -49,6 +49,13 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.2" date="2027-01-02">
+      <description>
+        <ul>
+          <li>When a saved command ends its output stays in view: Enter runs it again, Ctrl+W closes it</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.1" date="2027-01-02">
       <description>
         <ul>

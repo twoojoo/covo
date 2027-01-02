@@ -639,7 +639,7 @@ fn wait_stopped(mut commands: Vec<(u64, String)>) -> Outcome {
     let start = Instant::now();
     loop {
         let state = state()?;
-        let runs = |id: u64| state.tabs.iter().any(|t| t.saved == Some(id));
+        let runs = |id: u64| state.tabs.iter().any(|t| t.saved == Some(id) && !t.ended());
         for (_, name) in commands.extract_if(.., |c| !runs(c.0)) {
             print(&format!("“{name}” stopped\n"))?;
         }
@@ -657,7 +657,7 @@ fn wait_stopped(mut commands: Vec<(u64, String)>) -> Outcome {
 
 fn logs(state: &State, id: u64, name: &str) -> Outcome {
     let end = |text: String| if text.is_empty() { text } else { text + "\n" };
-    if state.tabs.iter().any(|t| t.saved == Some(id))
+    if state.tabs.iter().any(|t| t.saved == Some(id) && !t.ended())
         && let Some(stream) = ask::find()?
         && let Answer::Output { text } = send(stream, &Ask::Output { command: id })?
     {
