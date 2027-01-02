@@ -102,6 +102,7 @@ A native GNOME app, light and without Electron, on Alacritty's engine (`alacritt
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Previous / next |
 | `Alt+1` … `Alt+9` | Go to a project, in the order of the selector |
 | `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` | Previous / next project |
+| Two fingers sideways on the sidebar | Previous / next project, with a touchpad |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / down, or back to one |
 | `Ctrl+Shift+O` | Go to the other terminal in view |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |

@@ -25,6 +25,7 @@ mod automatic;
 mod history;
 mod panes;
 mod sidebar;
+mod swipe;
 
 struct Tab {
     id: u64,
@@ -51,6 +52,8 @@ pub struct Covo {
     app: adw::Application,
     window: adw::ApplicationWindow,
     selector: sidebar::Selector,
+    /// What is in the sidebar below the selector.
+    slide: swipe::Slide,
     /// Terminals of the project in view, except those of saved commands.
     list: gtk::ListBox,
     commands: gtk::ListBox,
@@ -203,7 +206,8 @@ impl Covo {
         side.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         side.append(&bar);
         side.append(&commands_scroller);
-        sidebar.set_content(Some(&side));
+        let slide = swipe::Slide::new(&side);
+        sidebar.set_content(Some(&slide));
 
         let title = adw::WindowTitle::new("Covo", "");
         let restart = gtk::Button::builder()
@@ -280,6 +284,7 @@ impl Covo {
             app: app.clone(),
             window,
             selector,
+            slide,
             list,
             commands,
             rows: RefCell::default(),
@@ -311,6 +316,7 @@ impl Covo {
             restarting: Cell::new(false),
         });
         covo.setup();
+        covo.setup_swipe(&sidebar);
         covo.connect();
     }
 
